@@ -16,7 +16,14 @@ from .run_all import map_paired_bwa_mem
 from .bam_reader import iter_mismatches_parallel, extract_errors_parallel
 from .vcf_reader import load_variant_positions, variant_sites
 from .mismatch_classify import classify_mismatches
-from .bqsr_compare import compare_bqsr, dropped_after_bqsr, write_bqsr_deltas_csv
+from .bqsr_compare import (
+    compare_bqsr,
+    compare_bqsr_samples,
+    dropped_after_bqsr,
+    summarize_bam_by_sample,
+    write_bqsr_comparison_json,
+    write_bqsr_deltas_csv,
+)
 from .quality_stats import QualityDistribution, summarize_comparison
 from .calibration import Calibration, summarize_calibration
 
@@ -96,6 +103,12 @@ def cmd_compare(args: argparse.Namespace) -> None:
 
 
 def cmd_bqsr(args: argparse.Namespace) -> None:
+    required = ("bam_before", "bam_after", "technology", "out")
+    if any(getattr(args, name) is None for name in required):
+        raise SystemExit(
+            "bqsr requires --bam-before, --bam-after, --technology and --out; "
+            "use `bqsr compare` for per-sample comparison"
+        )
     variant_positions = (
         load_variant_positions(args.vcf, threads=args.threads) if args.vcf else set()
     )
@@ -128,6 +141,26 @@ def cmd_bqsr(args: argparse.Namespace) -> None:
 
     write_bqsr_deltas_csv(deltas, args.out)
     print(f"[bqsr] wrote {args.out}")
+
+
+def cmd_bqsr_compare(args: argparse.Namespace) -> None:
+    variant_positions = load_variant_positions(args.vcf) if args.vcf else set()
+    sites = variant_sites(variant_positions) if variant_positions else {}
+    before = summarize_bam_by_sample(
+        args.bam_before, args.reference, min_mapq=args.min_mapq,
+        variant_sites=sites, threads=args.threads,
+    )
+    after = summarize_bam_by_sample(
+        args.bam_after, args.reference, min_mapq=args.min_mapq,
+        variant_sites=sites, threads=args.threads,
+    )
+    report = compare_bqsr_samples(before, after)
+    write_bqsr_comparison_json(report, args.out)
+
+    for sample in report["samples"]:
+        if sample["status"] in ("missing_before", "missing_after", "count_mismatch"):
+            print(f"[bqsr compare] warning: {sample['sample']}: {sample['status']}")
+    print(f"[bqsr compare] wrote {args.out}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -166,16 +199,27 @@ def build_parser() -> argparse.ArgumentParser:
     pc.add_argument("--threads", type=int, default=2, help="the two CSVs are read in parallel when > 1")
     pc.set_defaults(func=cmd_compare)
 
-    pb = sub.add_parser("bqsr", help="Compare base qualities at error sites before vs after BQSR")
-    pb.add_argument("--bam-before", required=True)
-    pb.add_argument("--bam-after", required=True)
-    pb.add_argument("--technology", required=True)
+    pb = sub.add_parser("bqsr", help="Compare base qualities before vs after BQSR")
+    pb.add_argument("--bam-before")
+    pb.add_argument("--bam-after")
+    pb.add_argument("--technology")
     pb.add_argument("--reference", help="reference FASTA, needed only if BAMs lack MD tags")
     pb.add_argument("--vcf", help="VCF/BCF of called variants, to exclude real variants")
     pb.add_argument("--min-mapq", type=int, default=1)
-    pb.add_argument("--out", required=True)
+    pb.add_argument("--out")
     pb.add_argument("--threads", type=int, default=4, help="processes scanning each BAM in parallel")
     pb.set_defaults(func=cmd_bqsr)
+
+    pb_sub = pb.add_subparsers(dest="bqsr_command")
+    pbc = pb_sub.add_parser("compare", help="Compare BQSR results separately for each BAM sample")
+    pbc.add_argument("--bam-before", required=True)
+    pbc.add_argument("--bam-after", required=True)
+    pbc.add_argument("--reference", help="reference FASTA for empirical calibration")
+    pbc.add_argument("--vcf", help="VCF/BCF of known variants to exclude from calibration")
+    pbc.add_argument("--min-mapq", type=int, default=1)
+    pbc.add_argument("--out", required=True, help="JSON output path")
+    pbc.add_argument("--threads", type=int, default=4)
+    pbc.set_defaults(func=cmd_bqsr_compare)
 
     return p
 
