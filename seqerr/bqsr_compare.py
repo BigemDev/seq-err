@@ -7,11 +7,15 @@ Compares base qualities at matching read positions before and after BQSR recalib
 from __future__ import annotations
 
 import csv
+import json
+from bisect import bisect_left
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
-from .bam_reader import Mismatch
+import pysam
+
+from .bam_reader import Mismatch, _min_mapq_ok
 
 
 @dataclass
@@ -26,6 +30,238 @@ class BqsrDelta:
     delta: int  # qual_after - qual_before
     mapq_before: int
     mapq_after: int
+
+
+@dataclass
+class SampleBqsrStats:
+    sample: str
+    n_reads: int
+    n_bases: int
+    quality_histogram: dict[int, int]
+    calibration_total_histogram: dict[int, int]
+    calibration_error_histogram: dict[int, int]
+
+
+def summarize_bam_by_sample(
+    bam_path: str | Path,
+    reference_fasta: str | Path | None = None,
+    min_mapq: int = 1,
+    variant_sites: dict[str, list[int]] | None = None,
+    threads: int = 1,
+) -> dict[str, SampleBqsrStats]:
+    """Summarize quality and optional reference calibration metrics per RG sample."""
+    with pysam.AlignmentFile(str(bam_path), "rb", threads=max(1, threads)) as bam:
+        read_groups = bam.header.to_dict().get("RG", [])
+        rg_samples: dict[str, str] = {}
+        stats: dict[str, dict] = {}
+        for rg in read_groups:
+            rg_id = rg.get("ID")
+            sample = rg.get("SM")
+            if not rg_id or not sample:
+                raise ValueError(f"BAM read groups must have ID and SM fields: {bam_path}")
+            rg_samples[rg_id] = sample
+            stats.setdefault(sample, {
+                "n_reads": 0,
+                "n_bases": 0,
+                "quality_histogram": {},
+                "calibration_total_histogram": {},
+                "calibration_error_histogram": {},
+            })
+
+        if not stats:
+            raise ValueError(f"BAM has no read groups with sample names: {bam_path}")
+
+        fasta = pysam.FastaFile(str(reference_fasta)) if reference_fasta else None
+        try:
+            for read in bam.fetch(until_eof=True):
+                if not _min_mapq_ok(read, min_mapq):
+                    continue
+                if read.query_sequence is None or read.query_qualities is None:
+                    continue
+                if not read.has_tag("RG") or read.get_tag("RG") not in rg_samples:
+                    raise ValueError(
+                        f"Read {read.query_name!r} in {bam_path} has no known read group"
+                    )
+                sample_stats = stats[rg_samples[read.get_tag("RG")]]
+                sample_stats["n_reads"] += 1
+
+                sequence = read.query_sequence.upper()
+                qualities = read.query_qualities
+                reference_sequence = None
+                if fasta is not None:
+                    reference_sequence = fasta.fetch(
+                        read.reference_name, read.reference_start, read.reference_end
+                    ).upper()
+                sites = (variant_sites or {}).get(read.reference_name, [])
+
+                for query_pos, reference_pos in read.get_aligned_pairs(matches_only=True):
+                    quality = qualities[query_pos]
+                    sample_stats["n_bases"] += 1
+                    quality_hist = sample_stats["quality_histogram"]
+                    quality_hist[quality] = quality_hist.get(quality, 0) + 1
+
+                    if reference_sequence is None:
+                        continue
+                    ref_base = reference_sequence[reference_pos - read.reference_start]
+                    read_base = sequence[query_pos]
+                    if ref_base not in "ACGT" or read_base not in "ACGT":
+                        continue
+                    site_index = bisect_left(sites, reference_pos + 1)
+                    if site_index < len(sites) and sites[site_index] == reference_pos + 1:
+                        continue
+                    total_hist = sample_stats["calibration_total_histogram"]
+                    total_hist[quality] = total_hist.get(quality, 0) + 1
+                    if ref_base != read_base:
+                        error_hist = sample_stats["calibration_error_histogram"]
+                        error_hist[quality] = error_hist.get(quality, 0) + 1
+        finally:
+            if fasta is not None:
+                fasta.close()
+
+    return {
+        sample: SampleBqsrStats(sample=sample, **sample_stats)
+        for sample, sample_stats in stats.items()
+    }
+
+
+def _quality_summary(stats: SampleBqsrStats | None) -> dict:
+    if stats is None:
+        return {"n_reads": None, "n_bases": None, "mean": None, "median": None,
+                "histogram": {}}
+    histogram = stats.quality_histogram
+    n_bases = sum(histogram.values())
+    ordered_qualities = sorted(histogram)
+
+    def quality_at(index: int) -> int:
+        cumulative = 0
+        for quality in ordered_qualities:
+            cumulative += histogram[quality]
+            if index < cumulative:
+                return quality
+        raise IndexError(index)
+
+    if n_bases:
+        midpoint = n_bases // 2
+        median = (quality_at(midpoint) if n_bases % 2 else
+                  (quality_at(midpoint - 1) + quality_at(midpoint)) / 2)
+        mean = sum(q * count for q, count in histogram.items()) / n_bases
+    else:
+        mean = median = None
+    return {
+        "n_reads": stats.n_reads,
+        "n_bases": stats.n_bases,
+        "mean": mean,
+        "median": median,
+        "histogram": {str(q): histogram[q] for q in ordered_qualities},
+    }
+
+
+def _calibration_error(stats: SampleBqsrStats | None) -> float | None:
+    if stats is None or not stats.calibration_total_histogram:
+        return None
+    total_bases = sum(stats.calibration_total_histogram.values())
+    weighted_error = 0.0
+    for quality, n_bases in stats.calibration_total_histogram.items():
+        observed_rate = stats.calibration_error_histogram.get(quality, 0) / n_bases
+        expected_rate = 10 ** (-quality / 10)
+        weighted_error += abs(observed_rate - expected_rate) * n_bases
+    return weighted_error / total_bases
+
+
+def _calibration_bins(stats: SampleBqsrStats | None) -> dict[str, dict]:
+    if stats is None:
+        return {}
+    result = {}
+    for quality in sorted(stats.calibration_total_histogram):
+        n_bases = stats.calibration_total_histogram[quality]
+        n_errors = stats.calibration_error_histogram.get(quality, 0)
+        result[str(quality)] = {
+            "n_bases": n_bases,
+            "n_errors": n_errors,
+            "error_rate": n_errors / n_bases,
+        }
+    return result
+
+
+def compare_bqsr_samples(
+    before: dict[str, SampleBqsrStats],
+    after: dict[str, SampleBqsrStats],
+) -> dict:
+    """Build a JSON-ready report with a separate summary entry for each sample."""
+    samples = []
+    for sample in sorted(before.keys() | after.keys()):
+        before_stats = before.get(sample)
+        after_stats = after.get(sample)
+        quality_before = _quality_summary(before_stats)
+        quality_after = _quality_summary(after_stats)
+        before_mean, after_mean = quality_before["mean"], quality_after["mean"]
+        before_median, after_median = quality_before["median"], quality_after["median"]
+        before_hist = before_stats.quality_histogram if before_stats else {}
+        after_hist = after_stats.quality_histogram if after_stats else {}
+        quality_delta_hist = {
+            str(q): after_hist.get(q, 0) - before_hist.get(q, 0)
+            for q in sorted(before_hist.keys() | after_hist.keys())
+        }
+
+        error_before = _calibration_error(before_stats)
+        error_after = _calibration_error(after_stats)
+        if before_stats is None:
+            status = "missing_before"
+        elif after_stats is None:
+            status = "missing_after"
+        elif (before_stats.n_reads != after_stats.n_reads or
+              before_stats.n_bases != after_stats.n_bases):
+            status = "count_mismatch"
+        else:
+            status = "matched"
+
+        samples.append({
+            "sample": sample,
+            "status": status,
+            "present_before": before_stats is not None,
+            "present_after": after_stats is not None,
+            "counts": {
+                "reads_before": quality_before["n_reads"],
+                "reads_after": quality_after["n_reads"],
+                "reads_delta": (quality_after["n_reads"] - quality_before["n_reads"]
+                                if before_stats and after_stats else None),
+                "bases_before": quality_before["n_bases"],
+                "bases_after": quality_after["n_bases"],
+                "bases_delta": (quality_after["n_bases"] - quality_before["n_bases"]
+                                if before_stats and after_stats else None),
+            },
+            "quality": {
+                "mean_before": before_mean,
+                "mean_after": after_mean,
+                "mean_delta": (after_mean - before_mean
+                               if before_mean is not None and after_mean is not None else None),
+                "median_before": before_median,
+                "median_after": after_median,
+                "median_delta": (after_median - before_median
+                                 if before_median is not None and after_median is not None else None),
+                "histogram_before": quality_before["histogram"],
+                "histogram_after": quality_after["histogram"],
+                "histogram_delta": quality_delta_hist,
+            },
+            "calibration": {
+                "available": before_stats is not None and after_stats is not None and
+                              (bool(before_stats.calibration_total_histogram) or
+                               bool(after_stats.calibration_total_histogram)),
+                "error_before": error_before,
+                "error_after": error_after,
+                "error_delta": (error_after - error_before
+                                if error_before is not None and error_after is not None else None),
+                "bins_before": _calibration_bins(before_stats),
+                "bins_after": _calibration_bins(after_stats),
+            },
+        })
+    return {"samples": samples}
+
+
+def write_bqsr_comparison_json(report: dict, out_path: str | Path) -> None:
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
 
 
 def _index_by_key(mismatches: Iterable[Mismatch]) -> dict[tuple, Mismatch]:

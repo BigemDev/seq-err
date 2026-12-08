@@ -39,7 +39,7 @@ Generate a small synthetic paired-end dataset (Illumina-like low error quality
 and BGI-like high error quality):
 
 ```bash
-docker run --rm -v "$PWD":/app seq-err python make_synthetic_data.py
+docker run --rm -v "$PWD":/app seq-err python tests/make_synthetic_data.py
 ```
 
 Run the full comparison:
@@ -96,6 +96,24 @@ python -m seqerr.pipeline compare --errors-a out/a/errors.csv --errors-b out/b/e
                                   --label-a illumina --label-b bgi --out summary.txt
 python -m seqerr.pipeline bqsr    --bam-before raw.bam --bam-after bqsr.bam \
                                   --technology illumina --out deltas.csv
+python -m seqerr.pipeline bqsr compare --bam-before raw.bam --bam-after bqsr.bam \
+                                        --reference ref.fa --out bqsr-comparison.json
+```
+
+`bqsr compare` groups reads by the `SM` sample name in each BAM read group and
+writes one JSON result per sample. Pass `--reference` to include per-quality
+empirical calibration; an optional `--vcf` excludes known variant sites from
+that calculation.
+
+The normal `run_all` workflow can also write this report with `--bqsr`. This
+option treats `--bam-a` as pre-BQSR and `--bam-b` as post-BQSR, so both BAMs
+must be supplied with matching sample names in their read groups. It uses the
+workflow's `--threads` value and writes `bqsr_comparison.json` under `--out-dir`.
+For example:
+
+```bash
+python -m seqerr.run_all --bam-a raw.bam --bam-b recalibrated.bam \
+                         --reference ref.fa --out-dir results --bqsr --threads 4
 ```
 
 ## Synthetic variant dataset
