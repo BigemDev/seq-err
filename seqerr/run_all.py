@@ -15,6 +15,11 @@ from .bam_reader import extract_errors_parallel
 from .vcf_reader import load_variant_positions, variant_sites
 from .quality_stats import QualityDistribution, summarize_comparison
 from .calibration import Calibration, plot_calibration, summarize_calibration
+from .bqsr_compare import (
+    compare_bqsr_samples,
+    summarize_bam_by_sample,
+    write_bqsr_comparison_json,
+)
 
 
 @dataclass
@@ -337,7 +342,11 @@ def run_all(
     vcf_b: Optional[str] = None,
     consensus: bool = True,
     preset: str = "sr",
+    bqsr: bool = False,
 ) -> tuple[TechnologyResult, TechnologyResult]:
+
+    if bqsr and (not bam_a or not bam_b):
+        raise ValueError("--bqsr requires both --bam-a and --bam-b")
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -367,6 +376,22 @@ def run_all(
         min_mapq, min_base_qual, threads, extract_window_mb)
 
     _write_summary(out_dir, label_a, label_b, result_a, result_b)
+    if bqsr:
+        before = summarize_bam_by_sample(
+            bam_path_a, reference, min_mapq=min_mapq, variant_sites=sites,
+            threads=threads,
+        )
+        after = summarize_bam_by_sample(
+            bam_path_b, reference, min_mapq=min_mapq, variant_sites=sites,
+            threads=threads,
+        )
+        report = compare_bqsr_samples(before, after)
+        bqsr_path = out_dir / "bqsr_comparison.json"
+        write_bqsr_comparison_json(report, bqsr_path)
+        for sample in report["samples"]:
+            if sample["status"] in ("missing_before", "missing_after", "count_mismatch"):
+                print(f"[bqsr compare] warning: {sample['sample']}: {sample['status']}")
+        print(f"[bqsr compare] wrote {bqsr_path}")
     return result_a, result_b
 
 
@@ -435,6 +460,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--reads-b2", help="technology B: R2 reads (FASTA/FASTQ, .gz OK)")
     p.add_argument("--bam-a", help="technology A: already-mapped, indexed BAM (skip mapping)")
     p.add_argument("--bam-b", help="technology B: already-mapped, indexed BAM (skip mapping)")
+    p.add_argument("--bqsr", action="store_true",
+                   help="also compare --bam-a (before) to --bam-b (after) per read-group sample")
     p.add_argument("--label-a", default="illumina")
     p.add_argument("--label-b", default="bgi")
     p.add_argument("--reference", help="reference FASTA (required if mapping from reads)")
@@ -454,7 +481,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def add_threading_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--threads", type=int, default=4,
-                   help="threads/processes used by mapping, variant calling and mismatch extraction")
+                   help="threads/processes used by mapping, variant calling, extraction and BQSR comparison")
     p.add_argument("--hc-chunk-mb", type=int, default=25,
                    help="default: 25")
     p.add_argument("--gatk-java-options", default=None,
@@ -475,6 +502,7 @@ def main(argv: list[str] | None = None) -> None:
         reads_b2=args.reads_b2,
         bam_a=args.bam_a,
         bam_b=args.bam_b,
+        bqsr=args.bqsr,
         reference=args.reference,
         vcf=args.vcf,
         vcf_a=args.vcf_a,
