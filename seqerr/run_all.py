@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import subprocess
+import tempfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
@@ -299,6 +301,64 @@ def _prepare_reference(reference_path: Path):
         ], check=True)
 
 
+def _create_bqsr_bam(
+    bam_before: Path,
+    bam_after: Path,
+    reference: str | Path,
+    known_sites: str | Path,
+    threads: int = 1,
+    java_options: Optional[str] = None,
+) -> Path:
+    """Create and index a post-BQSR BAM using GATK, without exposing partial output."""
+    if bam_before.resolve() == bam_after.resolve():
+        raise ValueError("--bam-b must be a different path from --bam-a for BQSR")
+    if not bam_before.is_file():
+        raise FileNotFoundError(f"pre-BQSR BAM does not exist: {bam_before}")
+    if not Path(known_sites).is_file():
+        raise FileNotFoundError(f"BQSR known-sites VCF does not exist: {known_sites}")
+
+    bam_after.parent.mkdir(parents=True, exist_ok=True)
+    reference_path = Path(reference)
+    _prepare_reference(reference_path)
+
+    with tempfile.TemporaryDirectory(
+        prefix=f".{bam_after.name}.", dir=bam_after.parent
+    ) as temp_dir_name:
+        temp_dir = Path(temp_dir_name)
+        recal_table = temp_dir / "recal.table"
+        temp_bam = temp_dir / bam_after.name
+        gatk = ["gatk"]
+        if java_options:
+            gatk += ["--java-options", java_options]
+
+        print(f"[bqsr] creating recalibration table from {bam_before}")
+        subprocess.run(gatk + [
+            "BaseRecalibrator",
+            "-R", str(reference_path),
+            "-I", str(bam_before),
+            "--known-sites", str(known_sites),
+            "-O", str(recal_table),
+        ], check=True)
+
+        print(f"[bqsr] applying recalibration -> {bam_after}")
+        subprocess.run(gatk + [
+            "ApplyBQSR",
+            "-R", str(reference_path),
+            "-I", str(bam_before),
+            "--bqsr-recal-file", str(recal_table),
+            "-O", str(temp_bam),
+        ], check=True)
+        subprocess.run([
+            "samtools", "index", "-@", str(max(1, min(8, threads - 1))), str(temp_bam)
+        ], check=True)
+
+        os.replace(Path(f"{temp_bam}.bai"), Path(f"{bam_after}.bai"))
+        os.replace(temp_bam, bam_after)
+
+    print(f"[bqsr] created indexed BAM {bam_after}")
+    return bam_after
+
+
 def _intersect_vcfs(vcf_a: Path, vcf_b: Path, out_vcf: Path, threads: int = 1):
     t = str(max(1, threads))
     indexed = []
@@ -360,6 +420,15 @@ def run_all(
 
     bam_path_a = _get_or_map_bam(
         label_a, out_dir, reads_a1, reads_a2, bam_a, reference, preset, threads)
+    if bqsr and not Path(bam_b).is_file():
+        if not reference:
+            raise ValueError("--reference is required to create the post-BQSR BAM")
+        if not vcf:
+            raise ValueError("--vcf is required as GATK BQSR known sites when --bam-b is missing")
+        _create_bqsr_bam(
+            bam_path_a, Path(bam_b), reference, vcf,
+            threads=threads, java_options=gatk_java_options,
+        )
     bam_path_b = _get_or_map_bam(
         label_b, out_dir, reads_b1, reads_b2, bam_b, reference, preset, threads)
 
@@ -459,9 +528,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--reads-b1", help="technology B: R1 reads (FASTA/FASTQ, .gz OK)")
     p.add_argument("--reads-b2", help="technology B: R2 reads (FASTA/FASTQ, .gz OK)")
     p.add_argument("--bam-a", help="technology A: already-mapped, indexed BAM (skip mapping)")
-    p.add_argument("--bam-b", help="technology B: already-mapped, indexed BAM (skip mapping)")
+    p.add_argument("--bam-b", help="technology B BAM; with --bqsr, created from --bam-a if missing")
     p.add_argument("--bqsr", action="store_true",
-                   help="also compare --bam-a (before) to --bam-b (after) per read-group sample")
+                   help="create missing --bam-b with GATK BQSR, then compare it with --bam-a")
     p.add_argument("--label-a", default="illumina")
     p.add_argument("--label-b", default="bgi")
     p.add_argument("--reference", help="reference FASTA (required if mapping from reads)")

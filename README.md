@@ -105,11 +105,17 @@ writes one JSON result per sample. Pass `--reference` to include per-quality
 empirical calibration; an optional `--vcf` excludes known variant sites from
 that calculation.
 
-The normal `run_all` workflow can also write this report with `--bqsr`. This
-option treats `--bam-a` as pre-BQSR and `--bam-b` as post-BQSR, so both BAMs
-must be supplied with matching sample names in their read groups. It uses the
-workflow's `--threads` value and writes `bqsr_comparison.json` under `--out-dir`.
-For example:
+The normal `run_all` workflow can also write this report with `--bqsr`. It
+treats `--bam-a` as pre-BQSR and `--bam-b` as post-BQSR. If `--bam-b` does not
+exist, the workflow creates it with GATK `BaseRecalibrator` and `ApplyBQSR`,
+using `--vcf` as the known-sites input; in that case `--reference` and `--vcf`
+are required. The recalibrated BAM is indexed before analysis. If `--bam-b`
+already exists, it is used as supplied. Both BAMs need matching sample names
+in their read groups. The workflow writes `bqsr_comparison.json` under
+`--out-dir`.
+
+For example, this creates `recalibrated.bam` if it is missing, then runs the
+usual comparison:
 
 ```bash
 python -m seqerr.run_all --bam-a raw.bam --bam-b recalibrated.bam \
