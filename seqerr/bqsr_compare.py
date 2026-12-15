@@ -8,14 +8,16 @@ from __future__ import annotations
 
 import csv
 import json
+import multiprocessing as mp
 from bisect import bisect_left
+from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
 import pysam
 
-from .bam_reader import Mismatch, _min_mapq_ok
+from .bam_reader import Mismatch, _min_mapq_ok, plan_windows
 
 
 @dataclass
@@ -42,6 +44,103 @@ class SampleBqsrStats:
     calibration_error_histogram: dict[int, int]
 
 
+_SUMMARY_WORKER: dict = {}
+
+
+def _new_sample_summary() -> dict:
+    return {
+        "n_reads": 0,
+        "n_bases": 0,
+        "quality_histogram": Counter(),
+        "calibration_total_histogram": Counter(),
+        "calibration_error_histogram": Counter(),
+    }
+
+
+def _summary_worker_init(cfg: dict) -> None:
+    _SUMMARY_WORKER.clear()
+    _SUMMARY_WORKER.update(cfg)
+    _SUMMARY_WORKER["bam"] = pysam.AlignmentFile(
+        str(cfg["bam_path"]), "rb", threads=1
+    )
+    reference = cfg["reference"]
+    _SUMMARY_WORKER["fasta"] = pysam.FastaFile(reference) if reference else None
+
+
+def _accumulate_read_summary(read, stats: dict, rg_samples: dict[str, str],
+                             fasta, variant_sites: dict[str, list[int]],
+                             min_mapq: int) -> None:
+    if not _min_mapq_ok(read, min_mapq):
+        return
+    if read.query_sequence is None or read.query_qualities is None:
+        return
+    if not read.has_tag("RG") or read.get_tag("RG") not in rg_samples:
+        raise ValueError(f"Read {read.query_name!r} has no known read group")
+
+    sample_stats = stats[rg_samples[read.get_tag("RG")]]
+    sample_stats["n_reads"] += 1
+    sequence = read.query_sequence.upper()
+    qualities = read.query_qualities
+    reference_sequence = None
+    if fasta is not None:
+        reference_sequence = fasta.fetch(
+            read.reference_name, read.reference_start, read.reference_end
+        ).upper()
+    sites = variant_sites.get(read.reference_name, [])
+
+    for query_pos, reference_pos in read.get_aligned_pairs(matches_only=True):
+        quality = qualities[query_pos]
+        sample_stats["n_bases"] += 1
+        quality_hist = sample_stats["quality_histogram"]
+        quality_hist[quality] += 1
+
+        if reference_sequence is None:
+            continue
+        ref_base = reference_sequence[reference_pos - read.reference_start]
+        read_base = sequence[query_pos]
+        if ref_base not in "ACGT" or read_base not in "ACGT":
+            continue
+        site_index = bisect_left(sites, reference_pos + 1)
+        if site_index < len(sites) and sites[site_index] == reference_pos + 1:
+            continue
+        total_hist = sample_stats["calibration_total_histogram"]
+        total_hist[quality] += 1
+        if ref_base != read_base:
+            sample_stats["calibration_error_histogram"][quality] += 1
+
+
+def _summarize_window(task: tuple[int, str, int, int]) -> dict[str, dict]:
+    _, chrom, start, end = task
+    bam = _SUMMARY_WORKER["bam"]
+    rg_samples = _SUMMARY_WORKER["rg_samples"]
+    stats = {sample: _new_sample_summary()
+             for sample in _SUMMARY_WORKER["samples"]}
+    for read in bam.fetch(chrom, start, end):
+        # Reads spanning a window boundary are fetched by both windows. Assign
+        # each read to the window containing its alignment start.
+        if not start <= read.reference_start < end:
+            continue
+        _accumulate_read_summary(
+            read, stats, rg_samples, _SUMMARY_WORKER["fasta"],
+            _SUMMARY_WORKER["variant_sites"], _SUMMARY_WORKER["min_mapq"],
+        )
+    return stats
+
+
+def _merge_sample_summaries(dst: dict, src: dict) -> None:
+    for sample, source in src.items():
+        target = dst[sample]
+        target["n_reads"] += source["n_reads"]
+        target["n_bases"] += source["n_bases"]
+        target["quality_histogram"].update(source["quality_histogram"])
+        target["calibration_total_histogram"].update(
+            source["calibration_total_histogram"]
+        )
+        target["calibration_error_histogram"].update(
+            source["calibration_error_histogram"]
+        )
+
+
 def summarize_bam_by_sample(
     bam_path: str | Path,
     reference_fasta: str | Path | None = None,
@@ -50,76 +149,71 @@ def summarize_bam_by_sample(
     threads: int = 1,
 ) -> dict[str, SampleBqsrStats]:
     """Summarize quality and optional reference calibration metrics per RG sample."""
-    with pysam.AlignmentFile(str(bam_path), "rb", threads=max(1, threads)) as bam:
+    with pysam.AlignmentFile(str(bam_path), "rb", threads=1) as bam:
         read_groups = bam.header.to_dict().get("RG", [])
         rg_samples: dict[str, str] = {}
-        stats: dict[str, dict] = {}
+        samples = set()
         for rg in read_groups:
             rg_id = rg.get("ID")
             sample = rg.get("SM")
             if not rg_id or not sample:
                 raise ValueError(f"BAM read groups must have ID and SM fields: {bam_path}")
             rg_samples[rg_id] = sample
-            stats.setdefault(sample, {
-                "n_reads": 0,
-                "n_bases": 0,
-                "quality_histogram": {},
-                "calibration_total_histogram": {},
-                "calibration_error_histogram": {},
-            })
+            samples.add(sample)
 
-        if not stats:
+        if not samples:
             raise ValueError(f"BAM has no read groups with sample names: {bam_path}")
+        has_index = bam.has_index()
 
-        fasta = pysam.FastaFile(str(reference_fasta)) if reference_fasta else None
-        try:
-            for read in bam.fetch(until_eof=True):
-                if not _min_mapq_ok(read, min_mapq):
-                    continue
-                if read.query_sequence is None or read.query_qualities is None:
-                    continue
-                if not read.has_tag("RG") or read.get_tag("RG") not in rg_samples:
-                    raise ValueError(
-                        f"Read {read.query_name!r} in {bam_path} has no known read group"
-                    )
-                sample_stats = stats[rg_samples[read.get_tag("RG")]]
-                sample_stats["n_reads"] += 1
-
-                sequence = read.query_sequence.upper()
-                qualities = read.query_qualities
-                reference_sequence = None
+    stats = {sample: _new_sample_summary() for sample in samples}
+    if threads > 1 and has_index:
+        windows = plan_windows(bam_path, 5_000_000)
+        if windows:
+            cfg = {
+                "bam_path": str(bam_path),
+                "reference": str(reference_fasta) if reference_fasta else None,
+                "rg_samples": rg_samples,
+                "samples": tuple(samples),
+                "variant_sites": variant_sites or {},
+                "min_mapq": min_mapq,
+            }
+            try:
+                ctx = mp.get_context("fork")
+            except ValueError:
+                ctx = mp.get_context()
+            with ctx.Pool(min(threads, len(windows)), initializer=_summary_worker_init,
+                          initargs=(cfg,)) as pool:
+                done = 0
+                for part in pool.imap_unordered(_summarize_window, windows):
+                    _merge_sample_summaries(stats, part)
+                    done += 1
+                    if done % 25 == 0 or done == len(windows):
+                        print(f"[bqsr compare] {Path(bam_path).name}: "
+                              f"{done}/{len(windows)} windows done", flush=True)
+    else:
+        with pysam.AlignmentFile(str(bam_path), "rb", threads=1) as bam:
+            fasta = pysam.FastaFile(str(reference_fasta)) if reference_fasta else None
+            try:
+                for read in bam.fetch(until_eof=True):
+                    _accumulate_read_summary(read, stats, rg_samples, fasta,
+                                             variant_sites or {}, min_mapq)
+            finally:
                 if fasta is not None:
-                    reference_sequence = fasta.fetch(
-                        read.reference_name, read.reference_start, read.reference_end
-                    ).upper()
-                sites = (variant_sites or {}).get(read.reference_name, [])
-
-                for query_pos, reference_pos in read.get_aligned_pairs(matches_only=True):
-                    quality = qualities[query_pos]
-                    sample_stats["n_bases"] += 1
-                    quality_hist = sample_stats["quality_histogram"]
-                    quality_hist[quality] = quality_hist.get(quality, 0) + 1
-
-                    if reference_sequence is None:
-                        continue
-                    ref_base = reference_sequence[reference_pos - read.reference_start]
-                    read_base = sequence[query_pos]
-                    if ref_base not in "ACGT" or read_base not in "ACGT":
-                        continue
-                    site_index = bisect_left(sites, reference_pos + 1)
-                    if site_index < len(sites) and sites[site_index] == reference_pos + 1:
-                        continue
-                    total_hist = sample_stats["calibration_total_histogram"]
-                    total_hist[quality] = total_hist.get(quality, 0) + 1
-                    if ref_base != read_base:
-                        error_hist = sample_stats["calibration_error_histogram"]
-                        error_hist[quality] = error_hist.get(quality, 0) + 1
-        finally:
-            if fasta is not None:
-                fasta.close()
+                    fasta.close()
 
     return {
-        sample: SampleBqsrStats(sample=sample, **sample_stats)
+        sample: SampleBqsrStats(
+            sample=sample,
+            n_reads=sample_stats["n_reads"],
+            n_bases=sample_stats["n_bases"],
+            quality_histogram=dict(sample_stats["quality_histogram"]),
+            calibration_total_histogram=dict(
+                sample_stats["calibration_total_histogram"]
+            ),
+            calibration_error_histogram=dict(
+                sample_stats["calibration_error_histogram"]
+            ),
+        )
         for sample, sample_stats in stats.items()
     }
 
