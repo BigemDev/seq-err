@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,8 +45,11 @@ _BWA_INDEX_EXT = (".amb", ".ann", ".bwt", ".pac", ".sa")
 def ensure_bwa_index(reference: str | Path) -> None:
     ref = str(reference)
     if all(Path(ref + ext).exists() for ext in _BWA_INDEX_EXT):
+        print(f"[index] using existing BWA index for {ref}", flush=True)
         return
+    print(f"[index] building BWA index for {ref}", flush=True)
     subprocess.run(["bwa", "index", ref], check=True)
+    print(f"[index] BWA index ready for {ref}", flush=True)
 
 
 _PRESET_TO_BWA_OPTS = {
@@ -74,12 +79,18 @@ def map_paired_bwa_mem(
                          f"{', '.join(sorted(_PRESET_TO_BWA_OPTS))}")
     if threads < 1:
         raise ValueError("threads must be >= 1")
+    if sort_threads is None:
+        sort_threads = max(1, min(8, threads // 2))
+    if sort_threads < 1:
+        raise ValueError("sort_threads must be >= 1")
     out_bam = Path(out_bam)
     out_bam.parent.mkdir(parents=True, exist_ok=True)
     ensure_bwa_index(reference_fasta)
 
-    if sort_threads is None:
-        sort_threads = max(1, min(8, threads // 2))
+    print(f"[map:{label}] starting paired-end mapping", flush=True)
+    print(f"[map:{label}] R1={reads_r1} R2={reads_r2}", flush=True)
+    print(f"[map:{label}] bwa threads={threads}; samtools sort threads={sort_threads}; "
+          f"sort memory/thread={sort_mem}; output={out_bam}", flush=True)
 
     rg = f"@RG\\tID:{label}\\tSM:{label}\\tPL:{platform}"
 
@@ -90,8 +101,15 @@ def map_paired_bwa_mem(
                 "-T", str(out_bam.with_suffix("")) + ".sorttmp",
                 "-o", str(out_bam), "-"]
 
+    started = time.monotonic()
     bwa = subprocess.Popen(bwa_cmd, stdout=subprocess.PIPE)
-    srt = subprocess.Popen(sort_cmd, stdin=bwa.stdout)
+    try:
+        srt = subprocess.Popen(sort_cmd, stdin=bwa.stdout)
+    except BaseException:
+        bwa.stdout.close()
+        bwa.terminate()
+        bwa.wait()
+        raise
     bwa.stdout.close()
     srt_rc = srt.wait()
     bwa_rc = bwa.wait()
@@ -100,10 +118,124 @@ def map_paired_bwa_mem(
     if srt_rc != 0:
         raise RuntimeError(f"samtools sort failed with exit code {srt_rc}")
 
+    print(f"[map:{label}] indexing BAM using {sort_threads} threads", flush=True)
     subprocess.run(["samtools", "index", "-@", str(sort_threads), str(out_bam)], check=True)
 
     with pysam.AlignmentFile(str(out_bam), "rb") as bam:
-        return sum(s.mapped for s in bam.get_index_statistics())
+        n_mapped = sum(s.mapped for s in bam.get_index_statistics())
+    print(f"[map:{label}] complete: {n_mapped:,} mapped reads in "
+          f"{time.monotonic() - started:.1f}s -> {out_bam}", flush=True)
+    return n_mapped
+
+
+def _validate_input_file(path: str | Path, description: str) -> Path:
+    file_path = Path(path)
+    if not file_path.is_file():
+        raise FileNotFoundError(f"{description} does not exist or is not a file: {file_path}")
+    if file_path.stat().st_size == 0:
+        raise ValueError(f"{description} is empty: {file_path}")
+    if not os.access(file_path, os.R_OK):
+        raise PermissionError(f"{description} is not readable: {file_path}")
+    return file_path
+
+
+def _read_first_fastx(path: Path):
+    try:
+        with pysam.FastxFile(str(path)) as fastx:
+            return next(fastx, None)
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Cannot read FASTA/FASTQ input {path}: {exc}") from exc
+
+
+def _validate_read_pair(label: str, reads_r1: str, reads_r2: str) -> None:
+    r1_path = _validate_input_file(reads_r1, f"[{label}] R1 reads")
+    r2_path = _validate_input_file(reads_r2, f"[{label}] R2 reads")
+    first_r1, first_r2 = _read_first_fastx(r1_path), _read_first_fastx(r2_path)
+    if first_r1 is None or first_r2 is None:
+        raise ValueError(f"[{label}] read pair contains an empty FASTA/FASTQ file")
+    # Check a pair without imposing a full extra decompression pass over large FASTQs.
+    name_r1 = first_r1.name.split()[0].removesuffix("/1")
+    name_r2 = first_r2.name.split()[0].removesuffix("/2")
+    if name_r1 != name_r2:
+        raise ValueError(
+            f"[{label}] R1/R2 first read names do not match: "
+            f"{first_r1.name!r} vs {first_r2.name!r}"
+        )
+    if (first_r1.quality is None) != (first_r2.quality is None):
+        raise ValueError(f"[{label}] R1 and R2 must both be FASTA or both be FASTQ")
+
+
+def _validate_bam(path: str | Path, description: str) -> Path:
+    bam_path = _validate_input_file(path, description)
+    try:
+        with pysam.AlignmentFile(str(bam_path), "rb") as bam:
+            if not bam.has_index():
+                raise ValueError(f"{description} must be indexed: {bam_path}")
+    except (OSError, ValueError) as exc:
+        if isinstance(exc, ValueError) and "must be indexed" in str(exc):
+            raise
+        raise ValueError(f"Cannot open indexed {description} {bam_path}: {exc}") from exc
+    return bam_path
+
+
+def _validate_run_inputs(
+    label_a: str, label_b: str,
+    reads_a1: Optional[str], reads_a2: Optional[str],
+    reads_b1: Optional[str], reads_b2: Optional[str],
+    bam_a: Optional[str], bam_b: Optional[str],
+    reference: Optional[str], vcf: Optional[str],
+    vcf_a: Optional[str], vcf_b: Optional[str],
+    auto_gatk: bool, bqsr: bool, threads: int,
+) -> None:
+    if threads < 1:
+        raise ValueError("--threads must be >= 1")
+    if label_a in (".", "..") or label_b in (".", "..") or not re.fullmatch(
+            r"[A-Za-z0-9_.-]+", label_a or "") or not re.fullmatch(
+            r"[A-Za-z0-9_.-]+", label_b or ""):
+        raise ValueError("Labels must contain only letters, digits, dots, underscores, or hyphens")
+    if label_a == label_b:
+        raise ValueError("--label-a and --label-b must be different")
+    if bqsr and (not bam_a or not bam_b):
+        raise ValueError(
+            "--bqsr requires --bam-a and --bam-b: first map the FASTQ pairs to "
+            "indexed BAMs, then provide the pre-BQSR BAM and post-BQSR BAM path"
+        )
+
+    inputs = (
+        (label_a, reads_a1, reads_a2, bam_a),
+        (label_b, reads_b1, reads_b2, bam_b),
+    )
+    for label, reads1, reads2, bam_path in inputs:
+        if bool(reads1) != bool(reads2):
+            raise ValueError(f"[{label}] R1 and R2 must both be provided")
+        if bam_path and (reads1 or reads2):
+            bam_flag = "--bam-a" if label == label_a else "--bam-b"
+            raise ValueError(f"[{label}] provide either {bam_flag} or both read files, not both")
+        if bam_path:
+            is_bqsr_output = bqsr and label == label_b and not Path(bam_path).exists()
+            if not is_bqsr_output:
+                _validate_bam(bam_path, f"[{label}] BAM")
+        elif reads1 and reads2:
+            _validate_read_pair(label, reads1, reads2)
+        else:
+            raise ValueError(f"[{label}] provide both R1/R2 reads or an indexed BAM")
+
+    if (reads_a1 or reads_a2 or reads_b1 or reads_b2) and not reference:
+        raise ValueError("--reference is required when mapping from reads")
+    if reference:
+        _validate_input_file(reference, "Reference FASTA")
+    if auto_gatk and not reference:
+        raise ValueError("--reference is required with --auto-gatk")
+    for path, description in ((vcf, "VCF"), (vcf_a, "VCF A"), (vcf_b, "VCF B")):
+        if path:
+            _validate_input_file(path, description)
+    if bqsr and bam_a and bam_b:
+        if Path(bam_a).resolve() == Path(bam_b).resolve():
+            raise ValueError("--bam-b must be a different path from --bam-a for BQSR")
+        if not Path(bam_b).exists() and not vcf:
+            raise ValueError("--vcf is required as GATK known sites to create --bam-b")
+        if not Path(bam_b).exists() and not reference:
+            raise ValueError("--reference is required to create the post-BQSR --bam-b")
 
 
 def read_fai(reference: str | Path) -> list[tuple[str, int]]:
@@ -251,6 +383,9 @@ def _extract_and_classify(
     errors_csv = tech_dir / "errors.csv"
     variants_csv = tech_dir / "variants.csv"
 
+    extract_started = time.monotonic()
+    print(f"[extract:{label}] scanning {bam_path} with up to {threads} workers "
+          f"(window={window_mb} Mb)", flush=True)
     res = extract_errors_parallel(
         bam_path=bam_path,
         technology=label,
@@ -270,8 +405,9 @@ def _extract_and_classify(
     calibration = Calibration(label, res.calib_total_hist, res.calib_error_hist)
     calibration.write_csv(tech_dir / "calibration.csv")
 
-    print(f"[{label}] {res.n_mismatches} raw mismatches "
-          f"-> {res.n_errors} errors, {res.n_variants} known variants")
+    print(f"[{label}] {res.n_mismatches:,} raw mismatches "
+          f"-> {res.n_errors:,} errors, {res.n_variants:,} known variants "
+          f"in {time.monotonic() - extract_started:.1f}s", flush=True)
 
     return TechnologyResult(
         label=label,
@@ -404,13 +540,6 @@ def run_all(
     preset: str = "sr",
     bqsr: bool = False,
 ) -> tuple[TechnologyResult, TechnologyResult]:
-
-    if bqsr and (not bam_a or not bam_b):
-        raise ValueError("--bqsr requires both --bam-a and --bam-b")
-
-    out_dir = Path(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-
     if bool(vcf_a) != bool(vcf_b):
         raise ValueError("Both --vcf-a and --vcf-b must be provided together")
     if vcf and (vcf_a or auto_gatk):
@@ -418,6 +547,31 @@ def run_all(
     if auto_gatk and (vcf_a or vcf_b):
         raise ValueError("Use either --auto-gatk or --vcf-a/--vcf-b")
 
+    _validate_run_inputs(
+        label_a, label_b, reads_a1, reads_a2, reads_b1, reads_b2,
+        bam_a, bam_b, reference, vcf, vcf_a, vcf_b,
+        auto_gatk, bqsr, threads,
+    )
+    if hc_chunk_mb < 1:
+        raise ValueError("--hc-chunk-mb must be >= 1")
+    if extract_window_mb < 1:
+        raise ValueError("--extract-window-mb must be >= 1")
+
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    run_started = time.monotonic()
+    print(f"[run] starting comparison: {label_a} vs {label_b}", flush=True)
+    variant_mode = "auto-gatk" if auto_gatk else (
+        "provided VCF" if (vcf or vcf_a) else "no VCF"
+    )
+    print(f"[run] output={out_dir} threads={threads} variant_mode={variant_mode} "
+          f"bqsr_compare={'on' if bqsr else 'off'}", flush=True)
+    print(f"[run:{label_a}] input="
+          f"{bam_a if bam_a else f'{reads_a1} + {reads_a2}'}", flush=True)
+    print(f"[run:{label_b}] input="
+          f"{bam_b if bam_b else f'{reads_b1} + {reads_b2}'}", flush=True)
+
+    print(f"[run] preparing {label_a} BAM", flush=True)
     bam_path_a = _get_or_map_bam(
         label_a, out_dir, reads_a1, reads_a2, bam_a, reference, preset, threads)
     if bqsr and not Path(bam_b).is_file():
@@ -429,27 +583,36 @@ def run_all(
             bam_path_a, Path(bam_b), reference, vcf,
             threads=threads, java_options=gatk_java_options,
         )
+    print(f"[run] preparing {label_b} BAM", flush=True)
     bam_path_b = _get_or_map_bam(
         label_b, out_dir, reads_b1, reads_b2, bam_b, reference, preset, threads)
 
+    print("[run] preparing variant positions", flush=True)
+    variant_started = time.monotonic()
     variant_positions_a, variant_positions_b = _variant_positions_for_samples(
         auto_gatk, reference, out_dir, label_a, label_b, bam_path_a, bam_path_b,
         vcf, vcf_a, vcf_b, consensus, threads, hc_chunk_mb, gatk_java_options)
+    print(f"[run] variant preparation complete in {time.monotonic() - variant_started:.1f}s "
+          f"(A={len(variant_positions_a):,}, B={len(variant_positions_b):,} sites)", flush=True)
     sites = variant_sites(variant_positions_a, variant_positions_b)
 
+    print(f"[run] extracting and classifying {label_a}", flush=True)
     result_a = _extract_and_classify(
         label_a, bam_path_a, out_dir, reference, variant_positions_a, sites,
         min_mapq, min_base_qual, threads, extract_window_mb)
+    print(f"[run] extracting and classifying {label_b}", flush=True)
     result_b = _extract_and_classify(
         label_b, bam_path_b, out_dir, reference, variant_positions_b, sites,
         min_mapq, min_base_qual, threads, extract_window_mb)
 
     _write_summary(out_dir, label_a, label_b, result_a, result_b)
     if bqsr:
+        print(f"[bqsr compare] summarizing pre-BQSR BAM {bam_path_a}", flush=True)
         before = summarize_bam_by_sample(
             bam_path_a, reference, min_mapq=min_mapq, variant_sites=sites,
             threads=threads,
         )
+        print(f"[bqsr compare] summarizing post-BQSR BAM {bam_path_b}", flush=True)
         after = summarize_bam_by_sample(
             bam_path_b, reference, min_mapq=min_mapq, variant_sites=sites,
             threads=threads,
@@ -457,10 +620,16 @@ def run_all(
         report = compare_bqsr_samples(before, after)
         bqsr_path = out_dir / "bqsr_comparison.json"
         write_bqsr_comparison_json(report, bqsr_path)
+        status_counts = {}
         for sample in report["samples"]:
+            status_counts[sample["status"]] = status_counts.get(sample["status"], 0) + 1
             if sample["status"] in ("missing_before", "missing_after", "count_mismatch"):
                 print(f"[bqsr compare] warning: {sample['sample']}: {sample['status']}")
-        print(f"[bqsr compare] wrote {bqsr_path}")
+        print(f"[bqsr compare] samples={len(report['samples'])} statuses={status_counts}",
+              flush=True)
+        print(f"[bqsr compare] wrote {bqsr_path}", flush=True)
+    print(f"[run] complete in {time.monotonic() - run_started:.1f}s; results in {out_dir}",
+          flush=True)
     return result_a, result_b
 
 

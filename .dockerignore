@@ -1,0 +1,9 @@
+.git
+.pytest_cache
+__pycache__
+*.pyc
+data
+bams
+out
+bqsr_final_test
+bft.logs
