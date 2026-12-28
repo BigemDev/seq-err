@@ -17,7 +17,8 @@ from typing import Iterable
 
 import pysam
 
-from .bam_reader import Mismatch, _min_mapq_ok, plan_windows
+from .bam_reader import Mismatch, _in_intervals, _min_mapq_ok, plan_windows
+from .logging_utils import progress
 
 
 @dataclass
@@ -69,7 +70,7 @@ def _summary_worker_init(cfg: dict) -> None:
 
 def _accumulate_read_summary(read, stats: dict, rg_samples: dict[str, str],
                              fasta, variant_sites: dict[str, list[int]],
-                             min_mapq: int) -> None:
+                             min_mapq: int, confident_intervals=None) -> None:
     if not _min_mapq_ok(read, min_mapq):
         return
     if read.query_sequence is None or read.query_qualities is None:
@@ -86,23 +87,31 @@ def _accumulate_read_summary(read, stats: dict, rg_samples: dict[str, str],
         reference_sequence = fasta.fetch(
             read.reference_name, read.reference_start, read.reference_end
         ).upper()
+    else:
+        try:
+            reference_sequence = read.get_reference_sequence().upper()
+        except (ValueError, KeyError):
+            pass
     sites = variant_sites.get(read.reference_name, [])
 
     for query_pos, reference_pos in read.get_aligned_pairs(matches_only=True):
         quality = qualities[query_pos]
-        sample_stats["n_bases"] += 1
-        quality_hist = sample_stats["quality_histogram"]
-        quality_hist[quality] += 1
-
+        read_base = sequence[query_pos]
+        if read_base not in "ACGT":
+            continue
+        if not _in_intervals(confident_intervals, read.reference_name, reference_pos):
+            continue
         if reference_sequence is None:
             continue
         ref_base = reference_sequence[reference_pos - read.reference_start]
-        read_base = sequence[query_pos]
-        if ref_base not in "ACGT" or read_base not in "ACGT":
+        if ref_base not in "ACGT":
             continue
         site_index = bisect_left(sites, reference_pos + 1)
         if site_index < len(sites) and sites[site_index] == reference_pos + 1:
             continue
+        sample_stats["n_bases"] += 1
+        quality_hist = sample_stats["quality_histogram"]
+        quality_hist[quality] += 1
         total_hist = sample_stats["calibration_total_histogram"]
         total_hist[quality] += 1
         if ref_base != read_base:
@@ -123,6 +132,7 @@ def _summarize_window(task: tuple[int, str, int, int]) -> dict[str, dict]:
         _accumulate_read_summary(
             read, stats, rg_samples, _SUMMARY_WORKER["fasta"],
             _SUMMARY_WORKER["variant_sites"], _SUMMARY_WORKER["min_mapq"],
+            _SUMMARY_WORKER["confident_intervals"],
         )
     return stats
 
@@ -147,6 +157,7 @@ def summarize_bam_by_sample(
     min_mapq: int = 1,
     variant_sites: dict[str, list[int]] | None = None,
     threads: int = 1,
+    confident_intervals=None,
 ) -> dict[str, SampleBqsrStats]:
     """Summarize quality and optional reference calibration metrics per RG sample."""
     with pysam.AlignmentFile(str(bam_path), "rb", threads=1) as bam:
@@ -176,6 +187,7 @@ def summarize_bam_by_sample(
                 "samples": tuple(samples),
                 "variant_sites": variant_sites or {},
                 "min_mapq": min_mapq,
+                "confident_intervals": confident_intervals,
             }
             try:
                 ctx = mp.get_context("fork")
@@ -188,15 +200,16 @@ def summarize_bam_by_sample(
                     _merge_sample_summaries(stats, part)
                     done += 1
                     if done % 25 == 0 or done == len(windows):
-                        print(f"[bqsr compare] {Path(bam_path).name}: "
-                              f"{done}/{len(windows)} windows done", flush=True)
+                        progress(f"[bqsr compare] {Path(bam_path).name}: "
+                                 f"{done}/{len(windows)} windows done")
     else:
         with pysam.AlignmentFile(str(bam_path), "rb", threads=1) as bam:
             fasta = pysam.FastaFile(str(reference_fasta)) if reference_fasta else None
             try:
                 for read in bam.fetch(until_eof=True):
                     _accumulate_read_summary(read, stats, rg_samples, fasta,
-                                             variant_sites or {}, min_mapq)
+                                             variant_sites or {}, min_mapq,
+                                             confident_intervals)
             finally:
                 if fasta is not None:
                     fasta.close()
@@ -277,6 +290,44 @@ def _calibration_bins(stats: SampleBqsrStats | None) -> dict[str, dict]:
     return result
 
 
+def _reference_match_metrics(stats: SampleBqsrStats | None) -> dict:
+    if stats is None or stats.n_bases == 0:
+        return {
+            "available": False,
+            "eligible_bases": None,
+            "reference_matches": None,
+            "reference_mismatches": None,
+            "reference_match_rate": None,
+            "reference_mismatch_rate": None,
+            "mismatches_per_million": None,
+            "expected_error_rate": None,
+            "observed_expected_error_ratio": None,
+        }
+
+    eligible_bases = stats.n_bases
+    mismatches = sum(stats.calibration_error_histogram.values())
+    matches = eligible_bases - mismatches
+    mismatch_rate = mismatches / eligible_bases
+    expected_errors = sum(
+        count * 10 ** (-quality / 10)
+        for quality, count in stats.quality_histogram.items()
+    )
+    expected_rate = expected_errors / eligible_bases
+    return {
+        "available": True,
+        "eligible_bases": eligible_bases,
+        "reference_matches": matches,
+        "reference_mismatches": mismatches,
+        "reference_match_rate": matches / eligible_bases,
+        "reference_mismatch_rate": mismatch_rate,
+        "mismatches_per_million": mismatch_rate * 1_000_000,
+        "expected_error_rate": expected_rate,
+        "observed_expected_error_ratio": (
+            mismatch_rate / expected_rate if expected_rate else None
+        ),
+    }
+
+
 def compare_bqsr_samples(
     before: dict[str, SampleBqsrStats],
     after: dict[str, SampleBqsrStats],
@@ -299,6 +350,8 @@ def compare_bqsr_samples(
 
         error_before = _calibration_error(before_stats)
         error_after = _calibration_error(after_stats)
+        reference_before = _reference_match_metrics(before_stats)
+        reference_after = _reference_match_metrics(after_stats)
         if before_stats is None:
             status = "missing_before"
         elif after_stats is None:
@@ -348,14 +401,100 @@ def compare_bqsr_samples(
                 "bins_before": _calibration_bins(before_stats),
                 "bins_after": _calibration_bins(after_stats),
             },
+            "reference_match": {
+                "available": reference_before["available"] or reference_after["available"],
+                "paired_available": reference_before["available"] and reference_after["available"],
+                "before": reference_before,
+                "after": reference_after,
+                "reference_match_rate_delta": (
+                    reference_after["reference_match_rate"] -
+                    reference_before["reference_match_rate"]
+                    if reference_before["available"] and reference_after["available"]
+                    else None
+                ),
+                "mismatches_per_million_delta": (
+                    reference_after["mismatches_per_million"] -
+                    reference_before["mismatches_per_million"]
+                    if reference_before["available"] and reference_after["available"]
+                    else None
+                ),
+            },
         })
     return {"samples": samples}
 
 
-def write_bqsr_comparison_json(report: dict, out_path: str | Path) -> None:
+_REFERENCE_MATCH_FIELDS = [
+    "sample", "status", "phase", "eligible_bases", "reference_matches",
+    "reference_mismatches", "reference_match_rate", "reference_mismatch_rate",
+    "mismatches_per_million", "expected_error_rate",
+    "observed_expected_error_ratio",
+]
+
+
+def _write_reference_match_csv(report: dict, out_path: Path) -> None:
+    with open(out_path, "w", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=_REFERENCE_MATCH_FIELDS)
+        writer.writeheader()
+        for sample in report["samples"]:
+            metrics = sample["reference_match"]
+            for phase in ("before", "after"):
+                writer.writerow({
+                    "sample": sample["sample"],
+                    "status": sample["status"],
+                    "phase": phase,
+                    **{field: metrics[phase][field]
+                       for field in _REFERENCE_MATCH_FIELDS[3:]},
+                })
+
+
+def _write_reference_match_plot(report: dict, out_path: Path) -> bool:
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import numpy as np
+
+    samples = report["samples"]
+    labels = [sample["sample"] for sample in samples]
+    before = [
+        sample["reference_match"]["before"]["mismatches_per_million"]
+        if sample["reference_match"]["before"]["available"] else np.nan
+        for sample in samples
+    ]
+    after = [
+        sample["reference_match"]["after"]["mismatches_per_million"]
+        if sample["reference_match"]["after"]["available"] else np.nan
+        for sample in samples
+    ]
+    if not any(np.isfinite(value) for value in before + after):
+        return False
+
+    x = np.arange(len(labels))
+    width = 0.38
+    fig, ax = plt.subplots()
+    ax.bar(x - width / 2, before, width, label="before BQSR", color="steelblue")
+    ax.bar(x + width / 2, after, width, label="after BQSR", color="darkorange")
+    ax.set_xticks(x, labels, rotation=25, ha="right")
+    ax.set(xlabel="sample / technology", ylabel="reference mismatches per 1,000,000 eligible bases",
+           title="Reference mismatch rate before and after BQSR")
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(out_path)
+    plt.close(fig)
+    return True
+
+
+def write_bqsr_comparison_json(
+    report: dict, out_path: str | Path,
+) -> tuple[Path, Path | None]:
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
+    csv_path = out_path.with_name(f"{out_path.stem}_reference_match.csv")
+    png_path = out_path.with_name(f"{out_path.stem}_reference_match.png")
+    _write_reference_match_csv(report, csv_path)
+    if _write_reference_match_plot(report, png_path):
+        return csv_path, png_path
+    return csv_path, None
 
 
 def _index_by_key(mismatches: Iterable[Mismatch]) -> dict[tuple, Mismatch]:

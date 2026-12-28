@@ -4,10 +4,13 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import tempfile
 import time
+import sys
+import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,10 +18,31 @@ from typing import Optional
 
 import pysam
 
-from .bam_reader import extract_errors_parallel
-from .vcf_reader import load_variant_positions, variant_sites
-from .quality_stats import QualityDistribution, summarize_comparison
-from .calibration import Calibration, plot_calibration, summarize_calibration
+from .bam_reader import extract_errors_parallel, load_bed_intervals
+from .logging_utils import (
+    configure_logging,
+    error,
+    external_line,
+    progress,
+    run_external,
+    run_external_pipeline,
+    summary,
+    summary_block,
+    warning,
+)
+from .vcf_reader import load_variant_positions, validate_vcf_bam_contigs, variant_sites
+from .quality_stats import (
+    QualityDistribution,
+    plot_error_quality_histogram,
+    summarize_comparison,
+)
+from .calibration import (
+    Calibration,
+    plot_calibration,
+    summarize_calibration,
+    write_reference_match_comparison,
+)
+from .analytics import write_analytics
 from .bqsr_compare import (
     compare_bqsr_samples,
     summarize_bam_by_sample,
@@ -45,11 +69,11 @@ _BWA_INDEX_EXT = (".amb", ".ann", ".bwt", ".pac", ".sa")
 def ensure_bwa_index(reference: str | Path) -> None:
     ref = str(reference)
     if all(Path(ref + ext).exists() for ext in _BWA_INDEX_EXT):
-        print(f"[index] using existing BWA index for {ref}", flush=True)
+        progress(f"[index] using existing BWA index for {ref}")
         return
-    print(f"[index] building BWA index for {ref}", flush=True)
-    subprocess.run(["bwa", "index", ref], check=True)
-    print(f"[index] BWA index ready for {ref}", flush=True)
+    progress(f"[index] building BWA index for {ref}")
+    run_external(["bwa", "index", ref], prefix="bwa index")
+    progress(f"[index] BWA index ready for {ref}")
 
 
 _PRESET_TO_BWA_OPTS = {
@@ -80,51 +104,42 @@ def map_paired_bwa_mem(
     if threads < 1:
         raise ValueError("threads must be >= 1")
     if sort_threads is None:
-        sort_threads = max(1, min(8, threads // 2))
-    if sort_threads < 1:
-        raise ValueError("sort_threads must be >= 1")
+        sort_threads = min(8, threads // 4)
+    if sort_threads < 0:
+        raise ValueError("sort_threads must be >= 0")
+    if sort_threads >= threads:
+        raise ValueError("sort_threads must be less than threads to leave a BWA worker")
+    bwa_threads = threads - sort_threads
     out_bam = Path(out_bam)
     out_bam.parent.mkdir(parents=True, exist_ok=True)
     ensure_bwa_index(reference_fasta)
 
-    print(f"[map:{label}] starting paired-end mapping", flush=True)
-    print(f"[map:{label}] R1={reads_r1} R2={reads_r2}", flush=True)
-    print(f"[map:{label}] bwa threads={threads}; samtools sort threads={sort_threads}; "
-          f"sort memory/thread={sort_mem}; output={out_bam}", flush=True)
+    progress(f"[map:{label}] starting paired-end mapping")
+    progress(f"[map:{label}] R1={reads_r1} R2={reads_r2}")
+    progress(f"[map:{label}] bwa threads={bwa_threads}; samtools sort additional threads={sort_threads}; "
+             f"configured thread budget={bwa_threads + sort_threads}/{threads}; "
+             f"sort memory/thread={sort_mem}; output={out_bam}")
 
     rg = f"@RG\\tID:{label}\\tSM:{label}\\tPL:{platform}"
 
-    bwa_cmd = ["bwa", "mem", "-t", str(threads), "-R", rg,
+    bwa_cmd = ["bwa", "mem", "-t", str(bwa_threads), "-R", rg,
                *_PRESET_TO_BWA_OPTS[preset], str(reference_fasta),
                str(reads_r1), str(reads_r2)]
     sort_cmd = ["samtools", "sort", "-@", str(sort_threads), "-m", sort_mem,
                 "-T", str(out_bam.with_suffix("")) + ".sorttmp",
                 "-o", str(out_bam), "-"]
 
-    started = time.monotonic()
-    bwa = subprocess.Popen(bwa_cmd, stdout=subprocess.PIPE)
-    try:
-        srt = subprocess.Popen(sort_cmd, stdin=bwa.stdout)
-    except BaseException:
-        bwa.stdout.close()
-        bwa.terminate()
-        bwa.wait()
-        raise
-    bwa.stdout.close()
-    srt_rc = srt.wait()
-    bwa_rc = bwa.wait()
-    if bwa_rc != 0:
-        raise RuntimeError(f"bwa mem failed with exit code {bwa_rc}")
-    if srt_rc != 0:
-        raise RuntimeError(f"samtools sort failed with exit code {srt_rc}")
+    bwa_rc, srt_rc = run_external_pipeline(bwa_cmd, sort_cmd, prefix=f"map:{label}")
+    if bwa_rc != 0 or srt_rc != 0:
+        raise RuntimeError(f"mapping pipeline failed: bwa={bwa_rc} samtools_sort={srt_rc}")
 
-    print(f"[map:{label}] indexing BAM using {sort_threads} threads", flush=True)
-    subprocess.run(["samtools", "index", "-@", str(sort_threads), str(out_bam)], check=True)
+    progress(f"[map:{label}] indexing BAM using {sort_threads} threads")
+    run_external(["samtools", "index", "-@", str(sort_threads), str(out_bam)],
+                 prefix=f"samtools index:{label}")
 
     with pysam.AlignmentFile(str(out_bam), "rb") as bam:
         n_mapped = sum(s.mapped for s in bam.get_index_statistics())
-    print(f"[map:{label}] complete: {n_mapped:,} mapped reads in "
-          f"{time.monotonic() - started:.1f}s -> {out_bam}", flush=True)
+    progress(f"[map:{label}] complete: {n_mapped:,} mapped reads -> {out_bam}")
     return n_mapped
 
 
@@ -241,7 +256,7 @@ def _validate_run_inputs(
 def read_fai(reference: str | Path) -> list[tuple[str, int]]:
     fai = Path(f"{reference}.fai")
     if not fai.exists():
-        subprocess.run(["samtools", "faidx", str(reference)], check=True)
+        run_external(["samtools", "faidx", str(reference)], prefix="samtools faidx")
     contigs = []
     with open(fai) as fh:
         for line in fh:
@@ -275,9 +290,8 @@ def plan_intervals(contigs: list[tuple[str, int]], chunk_size: int) -> list[list
     return tasks
 
 
-def _run_task(i, intervals, bam, reference, work_dir, java_options):
+def _haplotypecaller_command(i, intervals, bam, reference, work_dir, java_options):
     shard_vcf = work_dir / f"shard_{i:05d}.vcf.gz"
-    log = work_dir / f"shard_{i:05d}.log"
     cmd = ["gatk"]
     if java_options:
         cmd += ["--java-options", java_options]
@@ -285,11 +299,20 @@ def _run_task(i, intervals, bam, reference, work_dir, java_options):
             "-O", str(shard_vcf), "--native-pair-hmm-threads", "1"]
     for iv in intervals:
         cmd += ["-L", iv]
+    return cmd, shard_vcf
+
+
+def _run_task(i, intervals, bam, reference, work_dir, log_dir, java_options):
+    cmd, shard_vcf = _haplotypecaller_command(
+        i, intervals, bam, reference, work_dir, java_options
+    )
+    log = log_dir / f"shard_{i:05d}.log"
+    started = time.monotonic()
     with open(log, "w") as lf:
         rc = subprocess.run(cmd, stdout=lf, stderr=subprocess.STDOUT).returncode
     if rc != 0:
         raise RuntimeError(f"HaplotypeCaller failed on task {i} ({intervals[:3]}...), see {log}")
-    return shard_vcf
+    return shard_vcf, log, time.monotonic() - started
 
 
 def run_haplotypecaller_parallel(
@@ -305,22 +328,45 @@ def run_haplotypecaller_parallel(
     out_vcf.parent.mkdir(parents=True, exist_ok=True)
     work_dir = out_vcf.parent / f"{out_vcf.stem}_hc_tmp"
     work_dir.mkdir(parents=True, exist_ok=True)
+    log_dir = out_vcf.parent / f"{out_vcf.stem}_hc_logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
 
     tasks = plan_intervals(read_fai(reference), chunk_size)
     if not tasks:
         raise ValueError(f"reference has no contigs to process: {reference}")
-    print(f"[gatk] {out_vcf.name}: {len(tasks)} interval tasks, {threads} parallel")
+    progress(f"[gatk] {out_vcf.name}: {len(tasks)} interval tasks, {threads} parallel")
 
     shards: dict[int, Path] = {}
+    commands = {
+        i: _haplotypecaller_command(i, intervals, bam_path, reference, work_dir,
+                                   java_options)[0]
+        for i, intervals in enumerate(tasks)
+    }
+    for i, cmd in commands.items():
+        progress(f"command start [gatk shard {i:05d}]: {shlex.join(cmd)}")
     with ThreadPoolExecutor(max_workers=max(1, threads)) as pool:
-        futures = {pool.submit(_run_task, i, t, bam_path, reference, work_dir, java_options): i
+        futures = {pool.submit(_run_task, i, t, bam_path, reference, work_dir,
+                               log_dir, java_options): i
                    for i, t in enumerate(tasks)}
         done = 0
         try:
             for fut in as_completed(futures):
-                shards[futures[fut]] = fut.result()
+                task_index = futures[fut]
+                try:
+                    shard_path, shard_log, duration = fut.result()
+                except BaseException:
+                    shard_log = log_dir / f"shard_{task_index:05d}.log"
+                    if shard_log.exists():
+                        for line in shard_log.read_text(errors="replace").splitlines():
+                            external_line(f"[gatk shard {task_index:05d}]", line, failed=True)
+                    raise
+                shards[task_index] = shard_path
+                for line in shard_log.read_text(errors="replace").splitlines():
+                    external_line(f"[gatk shard {task_index:05d}]", line)
+                progress(f"command complete [gatk shard {task_index:05d}]: "
+                         f"exit_status=0 duration={duration:.2f}s; log={shard_log}")
                 done += 1
-                print(f"[gatk] {out_vcf.name}: {done}/{len(tasks)} tasks done", flush=True)
+                progress(f"[gatk] {out_vcf.name}: {done}/{len(tasks)} tasks done")
         except BaseException:
             for f in futures:
                 f.cancel()
@@ -328,13 +374,15 @@ def run_haplotypecaller_parallel(
 
     ordered = [str(shards[i]) for i in sorted(shards)]
     if len(ordered) == 1:
-        subprocess.run(["bcftools", "view", "-O", "v", "-o", str(out_vcf), ordered[0]], check=True)
+        run_external(["bcftools", "view", "-O", "v", "-o", str(out_vcf), ordered[0]],
+                     prefix="bcftools view")
     else:
-        subprocess.run(["bcftools", "concat", "-a", "-O", "v", "-o", str(out_vcf)] + ordered,
-                       check=True)
+        run_external(["bcftools", "concat", "-a", "-O", "v", "-o", str(out_vcf)] + ordered,
+                     prefix="bcftools concat")
 
     if not keep_tmp:
         shutil.rmtree(work_dir, ignore_errors=True)
+    progress(f"[gatk] kept shard logs under {log_dir}")
     return out_vcf
 
 
@@ -347,6 +395,7 @@ def _get_or_map_bam(
     reference: Optional[str],
     preset: str,
     threads: int = 1,
+    platform: str = "ILLUMINA",
 ) -> Path:
     if bam:
         if reads_r1 or reads_r2:
@@ -361,8 +410,9 @@ def _get_or_map_bam(
     n = map_paired_bwa_mem(
         reads_r1=reads_r1, reads_r2=reads_r2, reference_fasta=reference,
         out_bam=bam_path, label=label, threads=threads, preset=preset,
+        platform=platform,
     )
-    print(f"[{label}] mapped {n} alignments with bwa mem -> {bam_path}")
+    progress(f"[{label}] mapped {n} alignments with bwa mem -> {bam_path}")
     return bam_path
 
 
@@ -377,6 +427,7 @@ def _extract_and_classify(
     min_base_qual: int,
     threads: int = 1,
     window_mb: int = 5,
+    confident_intervals=None,
 ) -> TechnologyResult:
     tech_dir = out_dir / label
     tech_dir.mkdir(parents=True, exist_ok=True)
@@ -384,8 +435,8 @@ def _extract_and_classify(
     variants_csv = tech_dir / "variants.csv"
 
     extract_started = time.monotonic()
-    print(f"[extract:{label}] scanning {bam_path} with up to {threads} workers "
-          f"(window={window_mb} Mb)", flush=True)
+    progress(f"[extract:{label}] scanning {bam_path} with up to {threads} workers "
+             f"(window={window_mb} Mb)")
     res = extract_errors_parallel(
         bam_path=bam_path,
         technology=label,
@@ -398,16 +449,25 @@ def _extract_and_classify(
         min_base_qual=min_base_qual,
         threads=threads,
         window_size=window_mb * 1_000_000,
+        confident_intervals=confident_intervals,
     )
 
     dist = QualityDistribution.from_histogram(label, res.error_hist)
     dist.write_histogram_csv(tech_dir / "error_qual_histogram.csv")
+    plot_error_quality_histogram(
+        {label: dist}, tech_dir / "error_qual_histogram.png"
+    )
     calibration = Calibration(label, res.calib_total_hist, res.calib_error_hist)
     calibration.write_csv(tech_dir / "calibration.csv")
+    write_analytics(res.analytics, calibration, tech_dir,
+                    include_context=reference is not None)
 
-    print(f"[{label}] {res.n_mismatches:,} raw mismatches "
-          f"-> {res.n_errors:,} errors, {res.n_variants:,} known variants "
-          f"in {time.monotonic() - extract_started:.1f}s", flush=True)
+    progress(f"[{label}] {res.n_mismatches:,} raw mismatches "
+             f"-> {res.n_errors:,} errors, {res.n_variants:,} known variants "
+             f"in {time.monotonic() - extract_started:.1f}s")
+    progress(f"[output:{label}] {errors_csv}")
+    progress(f"[output:{label}] {variants_csv}")
+    progress(f"[output:{label}] {tech_dir / 'calibration.csv'}")
 
     return TechnologyResult(
         label=label,
@@ -425,16 +485,16 @@ def _extract_and_classify(
 def _prepare_reference(reference_path: Path):
     # samtools faidx
     if not Path(f"{reference_path}.fai").exists():
-        subprocess.run(["samtools", "faidx", str(reference_path)], check=True)
+        run_external(["samtools", "faidx", str(reference_path)], prefix="samtools faidx")
 
     # gatk CreateSequenceDictionary
     dict_path = reference_path.with_suffix(".dict")
     if not dict_path.exists():
-        subprocess.run([
+        run_external([
             "gatk", "CreateSequenceDictionary",
             "-R", str(reference_path),
             "-O", str(dict_path)
-        ], check=True)
+        ], prefix="gatk CreateSequenceDictionary")
 
 
 def _create_bqsr_bam(
@@ -467,31 +527,31 @@ def _create_bqsr_bam(
         if java_options:
             gatk += ["--java-options", java_options]
 
-        print(f"[bqsr] creating recalibration table from {bam_before}")
-        subprocess.run(gatk + [
+        progress(f"[bqsr] creating recalibration table from {bam_before}")
+        run_external(gatk + [
             "BaseRecalibrator",
             "-R", str(reference_path),
             "-I", str(bam_before),
             "--known-sites", str(known_sites),
             "-O", str(recal_table),
-        ], check=True)
+        ], prefix="gatk BaseRecalibrator")
 
-        print(f"[bqsr] applying recalibration -> {bam_after}")
-        subprocess.run(gatk + [
+        progress(f"[bqsr] applying recalibration -> {bam_after}")
+        run_external(gatk + [
             "ApplyBQSR",
             "-R", str(reference_path),
             "-I", str(bam_before),
             "--bqsr-recal-file", str(recal_table),
             "-O", str(temp_bam),
-        ], check=True)
-        subprocess.run([
+        ], prefix="gatk ApplyBQSR")
+        run_external([
             "samtools", "index", "-@", str(max(1, min(8, threads - 1))), str(temp_bam)
-        ], check=True)
+        ], prefix="samtools index BQSR BAM")
 
         os.replace(Path(f"{temp_bam}.bai"), Path(f"{bam_after}.bai"))
         os.replace(temp_bam, bam_after)
 
-    print(f"[bqsr] created indexed BAM {bam_after}")
+    progress(f"[bqsr] created indexed BAM {bam_after}")
     return bam_after
 
 
@@ -504,15 +564,17 @@ def _intersect_vcfs(vcf_a: Path, vcf_b: Path, out_vcf: Path, threads: int = 1):
         else:
             compressed = Path(f"{vcf}.gz")
             with open(compressed, "wb") as out:
-                subprocess.run(["bgzip", "-@", t, "-c", str(vcf)], stdout=out, check=True)
-        subprocess.run(["bcftools", "index", "--threads", t, "-f", str(compressed)], check=True)
+                run_external(["bgzip", "-@", t, "-c", str(vcf)], stdout=out,
+                             prefix="bgzip VCF")
+        run_external(["bcftools", "index", "--threads", t, "-f", str(compressed)],
+                     prefix="bcftools index")
         indexed.append(str(compressed))
 
-    subprocess.run([
+    run_external([
         "bcftools", "isec", "--threads", t, "-n=2", "-w", "1",
         *indexed,
         "-O", "v", "-o", str(out_vcf)
-    ], check=True)
+    ], prefix="bcftools isec")
 
 
 def run_all(
@@ -539,7 +601,12 @@ def run_all(
     consensus: bool = True,
     preset: str = "sr",
     bqsr: bool = False,
+    platform_a: str = "ILLUMINA",
+    platform_b: str = "DNBSEQ",
+    confident_bed: Optional[str] = None,
+    quiet: bool = False,
 ) -> tuple[TechnologyResult, TechnologyResult]:
+    configure_logging(quiet)
     if bool(vcf_a) != bool(vcf_b):
         raise ValueError("Both --vcf-a and --vcf-b must be provided together")
     if vcf and (vcf_a or auto_gatk):
@@ -552,6 +619,8 @@ def run_all(
         bam_a, bam_b, reference, vcf, vcf_a, vcf_b,
         auto_gatk, bqsr, threads,
     )
+    if not reference:
+        raise ValueError("--reference is required for extraction analytics")
     if hc_chunk_mb < 1:
         raise ValueError("--hc-chunk-mb must be >= 1")
     if extract_window_mb < 1:
@@ -560,20 +629,33 @@ def run_all(
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     run_started = time.monotonic()
-    print(f"[run] starting comparison: {label_a} vs {label_b}", flush=True)
+    progress(f"[run] starting comparison: {label_a} vs {label_b}")
     variant_mode = "auto-gatk" if auto_gatk else (
         "provided VCF" if (vcf or vcf_a) else "no VCF"
     )
-    print(f"[run] output={out_dir} threads={threads} variant_mode={variant_mode} "
-          f"bqsr_compare={'on' if bqsr else 'off'}", flush=True)
-    print(f"[run:{label_a}] input="
-          f"{bam_a if bam_a else f'{reads_a1} + {reads_a2}'}", flush=True)
-    print(f"[run:{label_b}] input="
-          f"{bam_b if bam_b else f'{reads_b1} + {reads_b2}'}", flush=True)
+    progress(f"[run] output={out_dir} threads={threads} variant_mode={variant_mode} "
+             f"bqsr_compare={'on' if bqsr else 'off'}")
+    progress(f"[run] settings: min_mapq={min_mapq} min_base_qual={min_base_qual} "
+             f"platform_a={platform_a} platform_b={platform_b} preset={preset} "
+             f"confident_bed={confident_bed} extract_window_mb={extract_window_mb} "
+             f"hc_chunk_mb={hc_chunk_mb} auto_gatk={auto_gatk}")
+    variant_warning = None
+    if not (auto_gatk or vcf or vcf_a):
+        variant_warning = (
+            "No variant source was provided; natural genetic variation cannot be "
+            "excluded, so some mismatches may be counted as sequencing errors."
+        )
+        warning(variant_warning)
+    confident_intervals = load_bed_intervals(confident_bed) if confident_bed else None
+    progress(f"[run:{label_a}] input="
+             f"{bam_a if bam_a else f'{reads_a1} + {reads_a2}'}")
+    progress(f"[run:{label_b}] input="
+             f"{bam_b if bam_b else f'{reads_b1} + {reads_b2}'}")
 
-    print(f"[run] preparing {label_a} BAM", flush=True)
+    progress(f"[run] preparing {label_a} BAM")
     bam_path_a = _get_or_map_bam(
-        label_a, out_dir, reads_a1, reads_a2, bam_a, reference, preset, threads)
+        label_a, out_dir, reads_a1, reads_a2, bam_a, reference, preset, threads,
+        platform_a)
     if bqsr and not Path(bam_b).is_file():
         if not reference:
             raise ValueError("--reference is required to create the post-BQSR BAM")
@@ -583,53 +665,55 @@ def run_all(
             bam_path_a, Path(bam_b), reference, vcf,
             threads=threads, java_options=gatk_java_options,
         )
-    print(f"[run] preparing {label_b} BAM", flush=True)
+    progress(f"[run] preparing {label_b} BAM")
     bam_path_b = _get_or_map_bam(
-        label_b, out_dir, reads_b1, reads_b2, bam_b, reference, preset, threads)
+        label_b, out_dir, reads_b1, reads_b2, bam_b, reference, preset, threads,
+        platform_b)
 
-    print("[run] preparing variant positions", flush=True)
+    progress("[run] preparing variant positions")
     variant_started = time.monotonic()
     variant_positions_a, variant_positions_b = _variant_positions_for_samples(
         auto_gatk, reference, out_dir, label_a, label_b, bam_path_a, bam_path_b,
         vcf, vcf_a, vcf_b, consensus, threads, hc_chunk_mb, gatk_java_options)
-    print(f"[run] variant preparation complete in {time.monotonic() - variant_started:.1f}s "
-          f"(A={len(variant_positions_a):,}, B={len(variant_positions_b):,} sites)", flush=True)
+    progress(f"[run] variant preparation complete in {time.monotonic() - variant_started:.1f}s "
+             f"(A={len(variant_positions_a):,}, B={len(variant_positions_b):,} sites)")
     sites = variant_sites(variant_positions_a, variant_positions_b)
 
-    print(f"[run] extracting and classifying {label_a}", flush=True)
+    progress(f"[run] extracting and classifying {label_a}")
     result_a = _extract_and_classify(
         label_a, bam_path_a, out_dir, reference, variant_positions_a, sites,
-        min_mapq, min_base_qual, threads, extract_window_mb)
-    print(f"[run] extracting and classifying {label_b}", flush=True)
+        min_mapq, min_base_qual, threads, extract_window_mb, confident_intervals)
+    progress(f"[run] extracting and classifying {label_b}")
     result_b = _extract_and_classify(
         label_b, bam_path_b, out_dir, reference, variant_positions_b, sites,
-        min_mapq, min_base_qual, threads, extract_window_mb)
+        min_mapq, min_base_qual, threads, extract_window_mb, confident_intervals)
 
-    _write_summary(out_dir, label_a, label_b, result_a, result_b)
+    _write_summary(out_dir, label_a, label_b, result_a, result_b, variant_warning)
     if bqsr:
-        print(f"[bqsr compare] summarizing pre-BQSR BAM {bam_path_a}", flush=True)
+        progress(f"[bqsr compare] summarizing pre-BQSR BAM {bam_path_a}")
         before = summarize_bam_by_sample(
             bam_path_a, reference, min_mapq=min_mapq, variant_sites=sites,
-            threads=threads,
+            threads=threads, confident_intervals=confident_intervals,
         )
-        print(f"[bqsr compare] summarizing post-BQSR BAM {bam_path_b}", flush=True)
+        progress(f"[bqsr compare] summarizing post-BQSR BAM {bam_path_b}")
         after = summarize_bam_by_sample(
             bam_path_b, reference, min_mapq=min_mapq, variant_sites=sites,
-            threads=threads,
+            threads=threads, confident_intervals=confident_intervals,
         )
         report = compare_bqsr_samples(before, after)
         bqsr_path = out_dir / "bqsr_comparison.json"
-        write_bqsr_comparison_json(report, bqsr_path)
+        reference_csv, reference_png = write_bqsr_comparison_json(report, bqsr_path)
         status_counts = {}
         for sample in report["samples"]:
             status_counts[sample["status"]] = status_counts.get(sample["status"], 0) + 1
             if sample["status"] in ("missing_before", "missing_after", "count_mismatch"):
-                print(f"[bqsr compare] warning: {sample['sample']}: {sample['status']}")
-        print(f"[bqsr compare] samples={len(report['samples'])} statuses={status_counts}",
-              flush=True)
-        print(f"[bqsr compare] wrote {bqsr_path}", flush=True)
-    print(f"[run] complete in {time.monotonic() - run_started:.1f}s; results in {out_dir}",
-          flush=True)
+                warning(f"[bqsr compare] {sample['sample']}: {sample['status']}")
+        progress(f"[bqsr compare] samples={len(report['samples'])} statuses={status_counts}")
+        progress(f"[output] {bqsr_path}")
+        progress(f"[output] {reference_csv}")
+        if reference_png:
+            progress(f"[output] {reference_png}")
+    progress(f"[run] complete in {time.monotonic() - run_started:.1f}s; results in {out_dir}")
     return result_a, result_b
 
 
@@ -650,12 +734,17 @@ def _variant_positions_for_samples(
     gatk_java_options: Optional[str],
 ) -> tuple[set, set]:
     if vcf_a and vcf_b:
+        validate_vcf_bam_contigs(vcf_a, bam_a)
+        validate_vcf_bam_contigs(vcf_b, bam_b)
         if consensus:
             _intersect_vcfs(Path(vcf_a), Path(vcf_b), out_dir / "consensus.vcf", threads)
         return (load_variant_positions(vcf_a, threads=threads),
                 load_variant_positions(vcf_b, threads=threads))
 
     if not auto_gatk:
+        if vcf:
+            validate_vcf_bam_contigs(vcf, bam_a)
+            validate_vcf_bam_contigs(vcf, bam_b)
         positions = load_variant_positions(vcf, threads=threads) if vcf else set()
         return positions, positions
     if not reference:
@@ -667,6 +756,7 @@ def _variant_positions_for_samples(
         run_haplotypecaller_parallel(
             bam_path, reference, vcf_path, threads=threads,
             chunk_size=hc_chunk_mb * 1_000_000, java_options=gatk_java_options)
+        validate_vcf_bam_contigs(vcf_path, bam_path)
     if consensus:
         _intersect_vcfs(paths[0], paths[1], out_dir / "consensus.vcf", threads)
     positions_a = load_variant_positions(str(paths[0]), threads=threads)
@@ -674,17 +764,21 @@ def _variant_positions_for_samples(
     return positions_a, positions_b
 
 
-def _write_summary(out_dir, label_a, label_b, result_a, result_b):
-    summary = summarize_comparison({label_a: result_a.distribution,
-                                    label_b: result_b.distribution})
+def _write_summary(out_dir, label_a, label_b, result_a, result_b, warning=None):
+    summary_text = summarize_comparison({label_a: result_a.distribution,
+                                         label_b: result_b.distribution})
     calibrations = {label_a: result_a.calibration, label_b: result_b.calibration}
-    summary += "\n\n" + summarize_calibration(calibrations)
+    summary_text += "\n\n" + summarize_calibration(calibrations)
+    if warning:
+        summary_text = f"WARNING: {warning}\n\n" + summary_text
     plot_calibration(calibrations, out_dir / "calibration.png")
+    match_csv, match_png = write_reference_match_comparison(calibrations, out_dir)
     summary_path = out_dir / "comparison_summary.txt"
-    summary_path.write_text(summary + "\n")
-    print()
-    print(summary)
-    print(f"\n[done] full report written under {out_dir}/")
+    summary_path.write_text(summary_text + "\n")
+    summary_block(summary_text)
+    summary(f"full report written under {out_dir}/")
+    progress(f"[output] {match_csv}")
+    progress(f"[output] {match_png}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -702,7 +796,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="create missing --bam-b with GATK BQSR, then compare it with --bam-a")
     p.add_argument("--label-a", default="illumina")
     p.add_argument("--label-b", default="bgi")
-    p.add_argument("--reference", help="reference FASTA (required if mapping from reads)")
+    p.add_argument("--reference", required=True,
+                   help="reference FASTA (required for extraction analytics and mapping)")
     p.add_argument("--vcf", help="VCF/BCF of called variants, to separate variants from errors")
     p.add_argument("--vcf-a", help="technology A: its own called VCF (requires --vcf-b)")
     p.add_argument("--vcf-b", help="technology B: its own called VCF (requires --vcf-a)")
@@ -710,6 +805,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="write consensus.vcf from per-technology VCFs (default: enabled)")
     p.add_argument("--out-dir", required=True)
     p.add_argument("--preset", default="sr", help="mapping preset for mapping (default: sr)")
+    p.add_argument("--platform-a", default="ILLUMINA", help="BAM PL tag for technology A")
+    p.add_argument("--platform-b", default="DNBSEQ", help="BAM PL tag for technology B")
+    p.add_argument("--confident-bed", help="optional BED of positions eligible for analysis")
     p.add_argument("--min-mapq", type=int, default=1)
     p.add_argument("--min-base-qual", type=int, default=0)
     p.add_argument("--auto-gatk", action="store_true", help="Auto gen VCF with GATK")
@@ -726,35 +824,51 @@ def add_threading_args(p: argparse.ArgumentParser) -> None:
                    help='default: no limit')
     p.add_argument("--extract-window-mb", type=int, default=5,
                    help="default: 5")
+    p.add_argument("--quiet", action="store_true",
+                   help="suppress progress messages; warnings and final summary remain")
 
 
 def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
-    run_all(
-        out_dir=args.out_dir,
-        label_a=args.label_a,
-        label_b=args.label_b,
-        reads_a1=args.reads_a1,
-        reads_a2=args.reads_a2,
-        reads_b1=args.reads_b1,
-        reads_b2=args.reads_b2,
-        bam_a=args.bam_a,
-        bam_b=args.bam_b,
-        bqsr=args.bqsr,
-        reference=args.reference,
-        vcf=args.vcf,
-        vcf_a=args.vcf_a,
-        vcf_b=args.vcf_b,
-        consensus=args.consensus,
-        preset=args.preset,
-        min_mapq=args.min_mapq,
-        min_base_qual=args.min_base_qual,
-        auto_gatk=args.auto_gatk,
-        threads=args.threads,
-        hc_chunk_mb=args.hc_chunk_mb,
-        gatk_java_options=args.gatk_java_options,
-        extract_window_mb=args.extract_window_mb,
-    )
+    configure_logging(args.quiet)
+    started = time.monotonic()
+    progress(f"[cli] settings={{{', '.join(f'{key}={value!r}' for key, value in vars(args).items())}}}")
+    try:
+        run_all(
+            out_dir=args.out_dir,
+            label_a=args.label_a,
+            label_b=args.label_b,
+            reads_a1=args.reads_a1,
+            reads_a2=args.reads_a2,
+            reads_b1=args.reads_b1,
+            reads_b2=args.reads_b2,
+            bam_a=args.bam_a,
+            bam_b=args.bam_b,
+            bqsr=args.bqsr,
+            reference=args.reference,
+            vcf=args.vcf,
+            vcf_a=args.vcf_a,
+            vcf_b=args.vcf_b,
+            consensus=args.consensus,
+            preset=args.preset,
+            platform_a=args.platform_a,
+            platform_b=args.platform_b,
+            confident_bed=args.confident_bed,
+            min_mapq=args.min_mapq,
+            min_base_qual=args.min_base_qual,
+            auto_gatk=args.auto_gatk,
+            threads=args.threads,
+            hc_chunk_mb=args.hc_chunk_mb,
+            gatk_java_options=args.gatk_java_options,
+            extract_window_mb=args.extract_window_mb,
+            quiet=args.quiet,
+        )
+    except BaseException as exc:
+        error(f"uncaught {type(exc).__name__}: {exc}; exit_status=1 "
+              f"duration={time.monotonic() - started:.2f}s")
+        traceback.print_exc(file=sys.stdout)
+        raise SystemExit(1) from exc
+    progress(f"[cli] exit_status=0 duration={time.monotonic() - started:.2f}s")
 
 
 if __name__ == "__main__":

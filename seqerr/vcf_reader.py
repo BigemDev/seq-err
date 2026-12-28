@@ -39,3 +39,15 @@ def variant_sites(*position_sets: set[tuple[str, int, str, str]]) -> dict[str, l
         for chrom, pos, ref, _ in positions:
             sites[chrom].update(range(pos, pos + len(ref)))
     return {chrom: sorted(positions) for chrom, positions in sites.items()}
+
+
+def validate_vcf_bam_contigs(vcf_path: str | Path, bam_path: str | Path) -> None:
+    """Reject a VCF and BAM with no contig names in common."""
+    with pysam.VariantFile(str(vcf_path)) as vcf:
+        vcf_contigs = set(vcf.header.contigs)
+    with pysam.AlignmentFile(str(bam_path), "rb") as bam:
+        bam_contigs = set(bam.references)
+    if not vcf_contigs.intersection(bam_contigs):
+        raise ValueError(
+            f"VCF {vcf_path} shares no contig names with BAM {bam_path}"
+        )
