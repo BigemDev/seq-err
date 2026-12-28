@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pysam
+from .logging_utils import progress
 
 @dataclass(frozen=True)
 class TruthVariant:
@@ -217,6 +218,6 @@ def generate_synthetic_variant_dataset(
  
 if __name__ == "__main__":
     ds = generate_synthetic_variant_dataset("synthetic_variant_data")
-    print(f"Generated {ds.n_reads} read pairs {ds.reads_r1_fastq} {ds.reads_r2_fastq}")
-    print(f"Reference {ds.reference_fasta}")
-    print(f"Truth VCF ({len(ds.variants)} variants) {ds.truth_vcf}")
+    progress(f"Generated {ds.n_reads} read pairs {ds.reads_r1_fastq} {ds.reads_r2_fastq}")
+    progress(f"Reference {ds.reference_fasta}")
+    progress(f"Truth VCF ({len(ds.variants)} variants) {ds.truth_vcf}")

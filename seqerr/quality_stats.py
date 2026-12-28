@@ -65,6 +65,34 @@ class QualityDistribution:
                 writer.writerow([self.technology, q, self.histogram[q]])
 
 
+def plot_error_quality_histogram(
+    distributions: dict[str, QualityDistribution], out_path: str | Path,
+) -> None:
+    """Write a grouped histogram of declared Q values at substitution errors."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    qualities = sorted({q for dist in distributions.values()
+                        for q in dist.histogram})
+    fig, ax = plt.subplots()
+    n_series = max(1, len(distributions))
+    width = 0.8 / n_series
+    for index, (technology, dist) in enumerate(distributions.items()):
+        offset = (index - (n_series - 1) / 2) * width
+        ax.bar([q + offset for q in qualities],
+               [dist.histogram.get(q, 0) for q in qualities],
+               width=width, label=technology)
+    ax.set(xlabel="declared base quality at substitution errors (Q)",
+           ylabel="error count", title="Error quality distribution")
+    ax.set_xticks(qualities)
+    if distributions:
+        ax.legend()
+    fig.tight_layout()
+    fig.savefig(str(out_path))
+    plt.close(fig)
+
+
 def compare_technologies(
     mismatches: Iterable[Mismatch],
     technologies: list[str],
