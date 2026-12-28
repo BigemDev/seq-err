@@ -359,9 +359,15 @@ def test_variant_sites_exclude_positions(tmp_path):
         reference_fasta=fa, variant_positions=variant_positions,
         variant_sites=sites, threads=1, window_size=10)
 
-    # errors.csv / variants.csv unchanged by passing variant_sites
-    assert (out_no / "e.csv").read_bytes() == (out_yes / "e.csv").read_bytes()
-    assert (out_no / "v.csv").read_bytes() == (out_yes / "v.csv").read_bytes()
+    # Variant-site coverage now classifies any observed allele at the site as
+    # a variant, including the first base of a multi-base REF allele.
+    assert res_no.n_errors == 2
+    assert res_no.n_variants == 0
+    assert res_yes.n_errors == 0
+    assert res_yes.n_variants == 2
+    assert len((out_no / "e.csv").read_text().splitlines()) == 3
+    assert len((out_yes / "e.csv").read_text().splitlines()) == 1
+    assert len((out_yes / "v.csv").read_text().splitlines()) == 3
 
     # oracle confirms site positions are removed from both counters
     seqs = {"chr1": ref}
@@ -389,19 +395,23 @@ def test_calibration_rows_zero_errors(tmp_path):
     rows = cal.rows()
     assert [r[:3] for r in rows] == [(20, 100, 5), (30, 50, 0), (40, 10, 1)]
     assert rows[0][3] == 0.05
-    assert rows[0][4] == -10 * math.log10(0.05)
+    assert rows[0][4] == -10 * math.log10(6 / 102)
+    assert rows[0][5] == rows[0][4] - 20
     assert rows[1][3] == 0.0
-    assert rows[1][4] is None  # zero errors -> empty empirical_q
+    assert rows[1][4] == -10 * math.log10(1 / 52)
     assert rows[2][3] == 0.1
-    assert rows[2][4] == -10 * math.log10(0.1)
+    assert rows[2][4] == -10 * math.log10(2 / 12)
+    assert 0 <= rows[1][6] < rows[1][7] <= 1
 
     path = tmp_path / "cal.csv"
     cal.write_csv(path)
     lines = path.read_text().splitlines()
-    assert lines[0] == ("technology,base_qual,n_bases,n_errors,"
-                        "error_rate,empirical_q")
-    q30 = [l for l in lines if l.startswith("tech,30,")][0]
-    assert q30 == "tech,30,50,0,0.0,"
+    assert lines[0] == ("technology,base_qual,n_bases,n_errors,error_rate,"
+                        "empirical_q,delta_q,wilson_95_low,wilson_95_high")
+    q30 = [l for l in lines if l.startswith("tech,30,")][0].split(",")
+    assert q30[:5] == ["tech", "30", "50", "0", "0.0"]
+    assert float(q30[5]) == -10 * math.log10(1 / 52)
+    assert float(q30[6]) == float(q30[5]) - 30
 
 
 def test_summarize_calibration_table():
@@ -409,6 +419,7 @@ def test_summarize_calibration_table():
     s = summarize_calibration({"t": cal})
     assert "t" in s
     assert "observed/expected" in s
+    assert "weighted_mean_abs_delta_q" in s
     # observed 0.05, expected 100*10^-2 / 100 = 0.01, ratio 5
     assert "5.000000" in s
 

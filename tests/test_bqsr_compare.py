@@ -1,3 +1,4 @@
+import csv
 import json
 import math
 import random
@@ -127,6 +128,16 @@ def test_sample_metrics_and_calibration_are_not_pooled(tmp_path):
 
         n_errors = round(rate * READ_LENGTH) * N_READS
         observed_rate = n_errors / (N_READS * READ_LENGTH)
+        match = result["reference_match"]
+        assert match["available"] is True
+        assert match["before"]["eligible_bases"] == N_READS * READ_LENGTH
+        assert match["after"]["eligible_bases"] == N_READS * READ_LENGTH
+        assert match["before"]["reference_mismatches"] == n_errors
+        assert match["after"]["reference_mismatches"] == n_errors
+        assert match["before"]["reference_match_rate"] == 1 - observed_rate
+        assert match["after"]["reference_match_rate"] == 1 - observed_rate
+        assert match["before"]["mismatches_per_million"] == observed_rate * 1_000_000
+        assert match["after"]["mismatches_per_million"] == observed_rate * 1_000_000
         assert result["calibration"]["bins_before"]["30"] == {
             "n_bases": N_READS * READ_LENGTH,
             "n_errors": n_errors,
@@ -200,7 +211,8 @@ def test_known_variant_site_is_excluded_from_calibration(tmp_path):
     stats = summarize_bam_by_sample(
         before, reference, variant_sites={"chr1": [1]}
     )["sample_a"]
-    assert stats.quality_histogram[30] == N_READS * READ_LENGTH
+    assert stats.n_bases == N_READS * READ_LENGTH - 1
+    assert stats.quality_histogram[30] == N_READS * READ_LENGTH - 1
     assert stats.calibration_total_histogram[30] == N_READS * READ_LENGTH - 1
 
 
@@ -221,6 +233,13 @@ def test_bqsr_compare_cli_writes_json_report(tmp_path):
     data = json.loads(output.read_text())
     assert [entry["sample"] for entry in data["samples"]] == list(SAMPLE_RATES)
     assert data["samples"][0]["calibration"]["available"] is True
+    assert output.with_name("comparison_reference_match.csv").is_file()
+    assert output.with_name("comparison_reference_match.png").stat().st_size > 0
+    with output.with_name("comparison_reference_match.csv").open(newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    assert len(rows) == 2 * len(SAMPLE_RATES)
+    assert {row["phase"] for row in rows} == {"before", "after"}
+    assert all(row["mismatches_per_million"] for row in rows)
 
 
 def test_legacy_bqsr_command_remains_available(tmp_path):
@@ -251,10 +270,12 @@ def test_normal_pipeline_bqsr_flag_uses_bam_arguments(tmp_path):
     report = json.loads((output_dir / "bqsr_comparison.json").read_text())
     assert [sample["sample"] for sample in report["samples"]] == list(SAMPLE_RATES)
     assert all(sample["status"] == "matched" for sample in report["samples"])
+    assert (output_dir / "bqsr_comparison_reference_match.csv").is_file()
+    assert (output_dir / "bqsr_comparison_reference_match.png").stat().st_size > 0
 
 
 def test_normal_pipeline_bqsr_flag_requires_bam_inputs(tmp_path):
-    with pytest.raises(ValueError, match="requires both --bam-a and --bam-b"):
+    with pytest.raises(ValueError, match="requires --bam-a and --bam-b"):
         run_all(
             out_dir=tmp_path,
             label_a="before",

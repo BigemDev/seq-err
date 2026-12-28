@@ -1,10 +1,9 @@
 """
 Correctness tests for the multi-process mismatch extraction.
 
-The ORIGINAL sequential implementation (per-base reference fetch, list-based
-classify, DictWriter CSV, statistics-based distribution) is kept below as an
-oracle. The new code must reproduce it exactly: same mismatches, same order,
-same CSV bytes, same statistics, for any thread count and window size.
+The original sequential implementation is kept below as an oracle for eligible
+ACGT mismatches. N calls and mismatches covered by variant REF sites are
+excluded under the shared eligibility rule.
 """
 import csv
 import random
@@ -20,6 +19,7 @@ from seqerr.bam_reader import (
 )
 from seqerr.mismatch_classify import classify_mismatches
 from seqerr.quality_stats import QualityDistribution
+from seqerr.vcf_reader import variant_sites
 
 
 # ----------------------------------------------------------------- oracle ---
@@ -44,7 +44,7 @@ def oracle_iter_mismatches(bam_path, technology, reference_fasta=None,
                     ref_base = fasta.fetch(chrom, ref_pos, ref_pos + 1).upper()
                 else:
                     ref_base = seq[0].upper()
-                if ref_base == read_base or ref_base not in "ACGT":
+                if ref_base not in "ACGT" or read_base not in "ACGT" or ref_base == read_base:
                     continue
                 base_qual = read.query_qualities[query_pos]
                 if base_qual < min_base_qual:
@@ -214,7 +214,7 @@ def test_extract_errors_parallel_equals_oracle(data, threads, window, with_varia
         rng = random.Random(3)
         variants = {(m.chrom, m.ref_pos, m.ref_base, m.read_base)
                     for m in rng.sample(allm, len(allm) // 3)}
-        errors, vars_ = classify_mismatches(allm, variants)
+        errors, vars_ = classify_mismatches(allm, variants, variant_sites(variants))
     else:
         errors, vars_ = allm, []
 

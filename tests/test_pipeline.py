@@ -1,8 +1,10 @@
+import csv
 import pysam
 import pytest
 
 from seqerr.bam_reader import iter_mismatches
 from seqerr.mismatch_classify import classify_mismatches
+from seqerr.pipeline import main as pipeline_main
 from seqerr.quality_stats import QualityDistribution
 
 
@@ -81,3 +83,33 @@ def test_min_mapq_filters_read(synthetic_bam):
         iter_mismatches(bam_path, "illumina", reference_fasta=ref_fa, min_mapq=61)
     )
     assert mismatches == []
+
+
+def test_extract_writes_error_quality_histogram_png(synthetic_bam, tmp_path):
+    bam_path, ref_fa, *_ = synthetic_bam
+    out_dir = tmp_path / "extracted"
+    pipeline_main([
+        "extract", "--bam", str(bam_path), "--technology", "synthetic",
+        "--reference", str(ref_fa), "--out-dir", str(out_dir), "--threads", "1",
+    ])
+    assert (out_dir / "error_qual_histogram.csv").is_file()
+    assert (out_dir / "error_qual_histogram.png").stat().st_size > 0
+
+
+def test_compare_writes_grouped_error_quality_histograms(tmp_path):
+    paths = []
+    for label, qualities in (("illumina", [10, 10]), ("bgi", [30])):
+        path = tmp_path / f"{label}_errors.csv"
+        with path.open("w", newline="") as fh:
+            writer = csv.writer(fh)
+            writer.writerow(["technology", "base_qual"])
+            writer.writerows([[label, quality] for quality in qualities])
+        paths.append(path)
+    output = tmp_path / "comparison.txt"
+    pipeline_main([
+        "compare", "--errors-a", str(paths[0]), "--errors-b", str(paths[1]),
+        "--label-a", "illumina", "--label-b", "bgi", "--out", str(output),
+    ])
+    assert (tmp_path / "comparison_error_qual_histogram.png").stat().st_size > 0
+    assert (tmp_path / "illumina_error_qual_histogram.png").stat().st_size > 0
+    assert (tmp_path / "bgi_error_qual_histogram.png").stat().st_size > 0
